@@ -7,9 +7,10 @@ import StyledSectionHeader from '~/components/StyledSectionHeader'
 import Input from '~/components/inputs/Input'
 import { useNotifications } from '~/context/NotificationContext'
 import api from '~/lib/api'
+import ConnectivitySettings from '~/components/settings/ConnectivitySettings'
 import { validateSettingValue } from '../../../app/utils/setting_value'
 
-export default function AdvancedPage({ advanced }: { advanced: { serviceLogsUrl: string } }) {
+export default function AdvancedPage({ advanced }: { advanced: { serviceLogsUrl: string; internetStatusTestUrl?: string; internetStatusTestUrlEnvOverride?: boolean } }) {
   const { addNotification } = useNotifications()
   const queryClient = useQueryClient()
   const [serviceLogsUrl, setServiceLogsUrl] = useState(advanced.serviceLogsUrl ?? '')
@@ -83,6 +84,10 @@ export default function AdvancedPage({ advanced }: { advanced: { serviceLogsUrl:
               </StyledButton>
             </div>
           </div>
+          <ConnectivitySettings
+            savedUrl={advanced.internetStatusTestUrl}
+            environmentOverride={advanced.internetStatusTestUrlEnvOverride}
+          />
         </main>
       </div>
     </SettingsLayout>

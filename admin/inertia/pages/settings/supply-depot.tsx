@@ -17,6 +17,8 @@ import { BROADCAST_CHANNELS } from '../../../constants/broadcast'
 import { IconDownload } from '@tabler/icons-react'
 import UpdateServiceModal from '~/components/UpdateServiceModal'
 import CustomAppModal, { CustomAppInitial } from '~/components/CustomAppModal'
+import ServiceStatsModal from '~/components/ServiceStatsModal'
+import ServiceLogsModal from '~/components/ServiceLogsModal'
 import SupplyDepotCard from '~/components/SupplyDepotCard'
 import { groupServicesByCategory } from '~/lib/supplyDepot'
 import { extractTag } from '~/lib/imageTag'
@@ -358,31 +360,18 @@ export default function SupplyDepotPage(props: {
     }
   }
 
-  async function handleViewLogs(record: ServiceSlim) {
-    try {
-      setLoading(true)
-      const res = await api.getServiceLogs(record.service_name)
-      const logs = res?.success ? res.logs : 'No logs available.'
-      openModal(
-        <StyledModal
-          title={`Logs — ${record.friendly_name || record.service_name}`}
-          open={true}
-          onCancel={closeAllModals}
-          cancelText="Close"
-          large
-        >
-          <pre className="max-h-[60vh] overflow-auto rounded-md bg-gray-900 p-4 text-left text-xs text-gray-100 whitespace-pre-wrap">
-            {logs || 'No logs available.'}
-          </pre>
-        </StyledModal>,
-        `${record.service_name}-logs-modal`
-      )
-    } catch (error) {
-      console.error(`Error fetching logs for ${record.service_name}:`, error)
-      showError(`Failed to fetch logs: ${error.message || 'Unknown error'}`)
-    } finally {
-      setLoading(false)
-    }
+  function handleViewLogs(record: ServiceSlim) {
+    openModal(
+      <ServiceLogsModal serviceName={record.service_name} friendlyName={record.friendly_name || record.service_name} open onClose={closeAllModals} />,
+      `${record.service_name}-logs-modal`
+    )
+  }
+
+  function handleViewStats(record: ServiceSlim) {
+    openModal(
+      <ServiceStatsModal serviceName={record.service_name} friendlyName={record.friendly_name || record.service_name} open onClose={closeAllModals} />,
+      `${record.service_name}-stats-modal`
+    )
   }
 
   function handleTogglePin(record: ServiceSlim, pinned: boolean) {
@@ -401,6 +390,7 @@ export default function SupplyDepotPage(props: {
     onEditCustom: handleEditCustomApp,
     onPullLatest: handlePullLatest,
     onViewLogs: handleViewLogs,
+    onViewStats: handleViewStats,
     onDeleteCustom: confirmDeleteCustomApp,
     onToggleAutoUpdate: handleToggleAutoUpdate,
     onTogglePin: handleTogglePin,

@@ -1,3 +1,4 @@
+import { PROTOMAPS_BUILD_BASE_URL } from '../../constants/world_basemap.js'
 import axios from 'axios'
 import vine from '@vinejs/vine'
 import db from '@adonisjs/lucid/services/db'
@@ -5,7 +6,9 @@ import type { TransactionClientContract } from '@adonisjs/lucid/types/database'
 import { isSafeOldContentPath, parseDatedContentFilename } from '../utils/content_path.js'
 import logger from '@adonisjs/core/services/logger'
 import { DateTime } from 'luxon'
-import { basename, join } from 'node:path'
+import { lstat } from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
+import { acquireDownloadLock } from '../utils/downloads.js'
 import CollectionManifest from '#models/collection_manifest'
 import InstalledResource from '#models/installed_resource'
 import WikipediaSelection from '#models/wikipedia_selection'
@@ -40,6 +43,79 @@ const VALIDATORS: Record<ManifestType, any> = {
   zim_categories: zimCategoriesSpecSchema,
   maps: mapsSpecSchema,
   wikipedia: wikipediaSpecSchema,
+}
+
+async function regularMapFile(filePath: string) {
+  try {
+    const stats = await lstat(filePath)
+    return stats.isFile() ? stats : null
+  } catch (error) {
+    if (error.code === 'ENOENT') return null
+    throw error
+  }
+}
+
+// Use the extractor/delete lock order and leave contended resources to their current owner.
+async function withMapReconcileLocks<T>(
+  resourceId: string,
+  filePath: string,
+  action: (signal: AbortSignal) => Promise<T>
+): Promise<T | 'busy'> {
+  const ownership = new AbortController()
+  try {
+    const region = resourceId.startsWith('extract-')
+      ? await acquireDownloadLock(join(dirname(filePath), resourceId), ownership)
+      : undefined
+    try {
+      const file = await acquireDownloadLock(filePath, ownership)
+      try {
+        return await action(ownership.signal)
+      } finally {
+        await file.release()
+      }
+    } finally {
+      await region?.release()
+    }
+  } catch (error) {
+    if (error.code === 'ELOCKED') return 'busy'
+    throw error
+  }
+}
+
+async function reconcileMapFile(
+  filePath: string,
+  { resource_id, version }: { resource_id: string; version: string },
+  url: string
+) {
+  return withMapReconcileLocks(resource_id, filePath, (signal) =>
+    db.transaction(async (trx) => {
+      const key = { resource_type: 'map' as const, resource_id }
+      const current = await InstalledResource.query({ client: trx }).where(key).forUpdate().first()
+      const stats = await regularMapFile(filePath)
+      if (!stats) return 'missing'
+      // A newer install can finish after enumeration and leave its old archive on disk.
+      if (
+        current &&
+        current.version > version &&
+        basename(current.file_path) === `${resource_id}_${current.version}.pmtiles` &&
+        isSafeOldContentPath(current.file_path, resource_id, dirname(filePath), 'map') &&
+        (await regularMapFile(current.file_path))
+      ) {
+        return 'superseded'
+      }
+      const attributes = {
+        version,
+        url,
+        file_path: filePath,
+        file_size_bytes: stats.size,
+        installed_at: DateTime.now(),
+      }
+      signal.throwIfAborted()
+      if (current) await current.merge(attributes).save()
+      else await InstalledResource.create({ ...key, ...attributes }, { client: trx })
+      return 'installed'
+    })
+  )
 }
 
 export class CollectionManifestService {
@@ -229,6 +305,8 @@ export class CollectionManifestService {
 
   static parseMapFilename(filename: string): { resource_id: string; version: string } | null {
     const name = filename.replace(/\.pmtiles$/, '')
+    const country = name.match(/^(extract-[a-z0-9-]+-z\d{1,2})_(\d{4}-\d{2}-\d{2})$/)
+    if (country) return { resource_id: country[1], version: country[2] }
     const match = name.match(/^(.+)_(\d{4}-\d{2})$/)
     if (!match) return null
     return { resource_id: match[1], version: match[2] }
@@ -367,8 +445,11 @@ export class CollectionManifestService {
     try {
       const mapDir = join(process.cwd(), this.mapStoragePath, 'pmtiles')
       await ensureDirectoryExists(mapDir)
+      const installedBeforeScan = await InstalledResource.query().where('resource_type', 'map')
       const mapItems = await listDirectoryContents(mapDir)
-      const mapFiles = mapItems.filter((f) => f.name.endsWith('.pmtiles'))
+      const mapFiles = mapItems
+        .filter((f) => f.type === 'file' && f.name.endsWith('.pmtiles'))
+        .sort((a, b) => b.name.localeCompare(a.name))
 
       // Get spec for URL/version lookup
       const mapSpec = await this.getCachedSpec<MapsSpec>('maps')
@@ -385,33 +466,41 @@ export class CollectionManifestService {
 
       for (const file of mapFiles) {
         const parsed = CollectionManifestService.parseMapFilename(file.name)
-        if (!parsed) continue
+        if (!parsed || seenMapIds.has(parsed.resource_id)) continue
 
-        seenMapIds.add(parsed.resource_id)
-
-        const specRes = mapResourceMap.get(parsed.resource_id)
-        const filePath = join(mapDir, file.name)
-        const stats = await getFileStatsIfExists(filePath)
-
-        await InstalledResource.updateOrCreate(
-          { resource_id: parsed.resource_id, resource_type: 'map' },
-          {
-            version: parsed.version,
-            url: specRes?.url || '',
-            file_path: filePath,
-            file_size_bytes: stats ? Number(stats.size) : null,
-            installed_at: DateTime.now(),
-          }
-        )
-        mapCount++
+        const url =
+          mapResourceMap.get(parsed.resource_id)?.url ||
+          (parsed.resource_id.startsWith('extract-')
+            ? `${PROTOMAPS_BUILD_BASE_URL}/${parsed.version.replaceAll('-', '')}.pmtiles`
+            : '')
+        const result = await reconcileMapFile(join(mapDir, file.name), parsed, url)
+        if (result !== 'missing') seenMapIds.add(parsed.resource_id)
+        if (result === 'installed') mapCount++
       }
 
-      // Remove entries for map files no longer on disk
-      const existingMaps = await InstalledResource.query().where('resource_type', 'map')
-      for (const entry of existingMaps) {
-        if (!seenMapIds.has(entry.resource_id)) {
-          await entry.delete()
+      for (const entry of installedBeforeScan) {
+        if (seenMapIds.has(entry.resource_id)) continue
+        // Match the original row, even if a worker reused its id for another edition.
+        const removeSnapshot = () =>
+          InstalledResource.query()
+            .where({
+              id: entry.id,
+              resource_type: 'map',
+              resource_id: entry.resource_id,
+              version: entry.version,
+              file_path: entry.file_path,
+            })
+            .delete()
+        if (!isSafeOldContentPath(entry.file_path, entry.resource_id, mapDir, 'map')) {
+          // An obsolete storage path must never create a lock outside the map directory.
+          await removeSnapshot()
+          continue
         }
+        await withMapReconcileLocks(entry.resource_id, entry.file_path, async (signal) => {
+          if (await regularMapFile(entry.file_path)) return
+          signal.throwIfAborted()
+          await removeSnapshot()
+        })
       }
     } catch (error) {
       logger.error('[CollectionManifestService] Error reconciling map files:', error)

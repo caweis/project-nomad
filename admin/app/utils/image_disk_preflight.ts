@@ -30,12 +30,20 @@ export const DISK_SAFETY_FACTOR = 2
 export const MIN_FREE_BYTES = 5 * 1024 * 1024 * 1024 // 5 GiB
 
 /** Free bytes on the root filesystem (best-effort, falls back to max available). */
-export async function getFreeBytes(systemService: SystemService): Promise<number | null> {
-  const info = await systemService.getSystemInfo()
-  if (!info?.fsSize?.length) return null
-  const root = info.fsSize.find((f) => f.mount === '/')
+export async function getFreeBytes(
+  systemService: SystemService,
+  filesystemOnly = false
+): Promise<number | null> {
+  // Policy previews read the same disk measurements without running optional
+  // diagnostic commands in an installed GPU container.
+  const info = filesystemOnly
+    ? { fsSize: await systemService.getFilesystemSizes() }
+    : await systemService.getSystemInfo()
+  const disks = info?.fsSize
+  if (!disks?.length) return null
+  const root = disks.find((f) => f.mount === '/')
   if (root) return root.available
-  return Math.max(...info.fsSize.map((f) => f.available))
+  return Math.max(...disks.map((f) => f.available))
 }
 
 function gib(bytes: number): string {
@@ -57,6 +65,7 @@ export async function checkImageDiskSpace(params: {
   hostArch: string
   containerRegistryService: ContainerRegistryService
   systemService: SystemService
+  filesystemOnly?: boolean
   warn?: (message: string) => void
 }): Promise<Blocker | null> {
   const { image, hostArch, containerRegistryService, systemService, warn } = params
@@ -69,7 +78,7 @@ export async function checkImageDiskSpace(params: {
     )
     const required = imageSize !== null ? imageSize * DISK_SAFETY_FACTOR : MIN_FREE_BYTES
 
-    const free = await getFreeBytes(systemService)
+    const free = await getFreeBytes(systemService, params.filesystemOnly)
     if (free === null) {
       warn?.('[ImageDiskPreflight] Could not determine free disk space; skipping disk check')
       return null

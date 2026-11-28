@@ -1,7 +1,9 @@
+import { useGenerationDatabase } from '../helpers/kb_generation_database.js'
 import { test } from '@japa/runner'
 import { RagService } from '../../app/services/rag_service.js'
 
-test.group('RagService relevance floor', () => {
+test.group('RagService relevance floor', (group) => {
+  group.each.setup(useGenerationDatabase)
   test('filters after reranking and before source diversity', async ({ assert }) => {
     const service = new RagService(
       {} as any,

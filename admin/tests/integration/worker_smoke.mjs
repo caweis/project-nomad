@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Queue, QueueEvents } from 'bullmq'
 import { Redis } from 'ioredis'
+import { countryExtractPhase, COUNTRY_EXTRACT_PHASE } from '../../build/app/utils/country_extract_phase.js'
 
 assert.equal(
   process.env.NOMAD_DISPOSABLE_REDIS,
@@ -28,6 +29,8 @@ const connection = { host: '127.0.0.1', port: Number(process.env.REDIS_PORT) }
 const redis = new Redis({ ...connection, maxRetriesPerRequest: null })
 const queue = new Queue('downloads', { connection })
 const events = new QueueEvents('downloads', { connection })
+const extracts = new Queue('pmtiles-extract', { connection })
+const extractEvents = new QueueEvents('pmtiles-extract', { connection })
 let worker
 let output = ''
 let slowStarted
@@ -57,15 +60,11 @@ try {
   await once(server, 'listening')
   await events.waitUntilReady()
   const port = server.address().port
-  worker = spawn(
-    process.execPath,
-    ['ace.js', 'queue:work', '--queue=downloads'],
-    {
-      cwd: join(adminRoot, 'build'),
-      env: { ...process.env, NODE_ENV: 'production', LOG_LEVEL: 'info' },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }
-  )
+  worker = spawn(process.execPath, ['ace.js', 'queue:work', '--all'], {
+    cwd: join(adminRoot, 'build'),
+    env: { ...process.env, NODE_ENV: 'production', LOG_LEVEL: 'info' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
   worker.stdout.on('data', (data) => {
     output += data
   })
@@ -122,12 +121,54 @@ try {
   })
   await assert.rejects(before.waitUntilFinished(events, 15000), /Download cancelled/)
   console.log('PASS cancellation requested before worker pickup is honored')
+  // Exercise production handler registration without fetching a planet archive.
+  // The cancellation arrives before worker pickup and must finish on attempt one.
+  await extractEvents.waitUntilReady()
+  const extractId = `extract-smoke-${runId}`
+  const timestamp = Date.now()
+  await extracts.pause()
+  const extract = await extracts.add(
+    'run-pmtiles-extract',
+    {
+      countries: ['US'],
+      maxzoom: 2,
+      buildKey: '20261128.pmtiles',
+      filename: 'extract-us-z2_2026-11-28.pmtiles',
+      estimatedBytes: 0,
+    },
+    { jobId: extractId, timestamp, attempts: 3 }
+  )
+  const key = extracts.toKey(extractId)
+  assert.equal(await countryExtractPhase(redis, key, timestamp, 'cancel'), 'cancel')
+  await extracts.resume()
+  await assert.rejects(
+    extract.waitUntilFinished(extractEvents, 15000),
+    /Download cancelled: by user/
+  )
+  const stopped = await extracts.getJob(extractId)
+  assert.equal(stopped.attemptsMade, 1)
+  assert.ok(stopped.finishedOn)
+  assert.equal(await countryExtractPhase(redis, key, timestamp, 'cancel'), 'stopped')
+  await countryExtractPhase(redis, key, timestamp, 'retry')
+  assert.equal(await redis.hget(key, COUNTRY_EXTRACT_PHASE), null)
+  await extracts.pause()
+  await stopped.retry('failed')
+  assert.equal(await countryExtractPhase(redis, key, timestamp, 'publish'), 'publishing')
+  assert.equal(await countryExtractPhase(redis, key, timestamp, 'cancel'), 'publishing')
+  await stopped.remove()
+  assert.equal(await countryExtractPhase(redis, key, timestamp, 'cancel'), 'stopped')
+  assert.equal(await redis.exists(key), 0, 'late cancellation must not recreate a removed job hash')
+  await extracts.resume()
   worker.kill('SIGTERM')
   await deadline(() => worker.exitCode !== null, 'graceful worker shutdown')
   assert.equal(worker.exitCode, 0, output)
-  console.log('4 passed: real worker startup, download, cancellation and shutdown')
+  console.log(
+    '5 passed: real workers, download, cancellation, shutdown and country extraction queue'
+  )
 } finally {
   if (worker && worker.exitCode === null) worker.kill('SIGKILL')
+  await extractEvents.close()
+  await extracts.close()
   await events.close()
   await queue.close()
   redis.disconnect()

@@ -108,6 +108,7 @@ export default defineConfig({
       pattern: 'resources/views/**/*.edge',
       reloadServer: false,
     },
+    { pattern: 'resources/geodata/**/*.geojson', reloadServer: false },
     {
       pattern: 'public/**',
       reloadServer: false,

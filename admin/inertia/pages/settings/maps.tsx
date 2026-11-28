@@ -6,7 +6,8 @@ import { useModals } from '~/context/ModalContext'
 import StyledModal from '~/components/StyledModal'
 import { FileEntry } from '../../../types/files'
 import { useNotifications } from '~/context/NotificationContext'
-import { useState } from 'react'
+import { useState, useEffect, useRef } from 'react'
+import CountryPickerModal from '~/components/CountryPickerModal'
 import api from '~/lib/api'
 import DownloadURLModal from '~/components/DownloadURLModal'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -48,10 +49,44 @@ export default function MapsManager(props: {
     refetchOnWindowFocus: false,
   })
 
-  const { invalidate: invalidateDownloads } = useDownloads({
+  const mapDownloadSeen = useRef(false)
+  const {
+    invalidate: invalidateDownloads,
+    data: downloads,
+    dataUpdatedAt,
+  } = useDownloads({
     filetype: 'map',
     enabled: true,
   })
+
+  useEffect(() => {
+    if (!dataUpdatedAt || !downloads) return
+    if (downloads.some((job) => job.countryExtract && job.status !== 'failed'))
+      mapDownloadSeen.current = true
+    else if (mapDownloadSeen.current) {
+      mapDownloadSeen.current = false
+      router.reload({ only: ['maps'] })
+    }
+  }, [downloads, dataUpdatedAt])
+
+  function openCountryPicker() {
+    openModal(
+      <CountryPickerModal
+        installedFilenames={props.maps.regionFiles.map((file) => file.name)}
+        onCancel={closeAllModals}
+        onDownloadStart={() => {
+          mapDownloadSeen.current = true
+          invalidateDownloads()
+          addNotification({
+            type: 'success',
+            message: 'Map queued. Follow its progress in Active Downloads.',
+          })
+          closeAllModals()
+        }}
+      />,
+      'country-picker'
+    )
+  }
 
   async function downloadBaseAssets() {
     try {
@@ -110,8 +145,14 @@ export default function MapsManager(props: {
     openModal(
       <StyledModal
         title="Confirm Delete?"
-        onConfirm={() => {
-          closeAllModals()
+        onConfirm={async () => {
+          try {
+            await api.deleteMapRegion(file.name)
+            closeAllModals()
+            router.reload({ only: ['maps'] })
+          } catch {
+            addNotification({ type: 'error', message: 'Could not delete the map file.' })
+          }
         }}
         onCancel={closeAllModals}
         open={true}
@@ -231,6 +272,20 @@ export default function MapsManager(props: {
               }}
             />
           )}
+          <Alert
+            title="Download by country or region"
+            message="Choose countries and a zoom level to estimate the download size."
+            type="info-inverted"
+            variant="bordered"
+            className="mt-8"
+            icon="IconMap2"
+            buttonProps={{
+              variant: 'primary',
+              children: 'Choose countries',
+              icon: 'IconMap2',
+              onClick: openCountryPicker,
+            }}
+          />
           <div className="mt-8 mb-6 flex items-center justify-between">
             <StyledSectionHeader title="Curated Map Regions" className="!mb-0" />
             <StyledButton

@@ -1,10 +1,14 @@
+import { CountriesService, InvalidCountrySelection } from '#services/countries_service'
+import { CountryExtractService } from '#services/country_extract_service'
+import { RunExtractPmtilesJob } from '#jobs/run_extract_pmtiles_job'
+import type { MapExtractRequest } from '../../types/maps.js'
 import { regionalMapPointerAfterError } from '../utils/regional_map_lfs.js'
 import { BaseStylesFile, MapLayer } from '../../types/maps.js'
 import {
   DownloadRemoteSuccessCallback,
   FileEntry,
 } from '../../types/files.js'
-import { doResumableDownloadWithRetry } from '../utils/downloads.js'
+import { acquireDownloadLock, doResumableDownloadWithRetry } from '../utils/downloads.js'
 import { filenameFromDownloadUrl } from '../utils/download_filename.js'
 import { downloadUrlOriginForLog } from '../utils/download_url_log.js'
 import { extract } from 'tar'
@@ -64,6 +68,39 @@ export class MapService implements IMapService {
   private readonly baseAssetsTarFile = 'base-assets.tar.gz'
   private readonly baseDirPath = join(process.cwd(), this.mapStoragePath)
   private baseAssetsExistCache: boolean | null = null
+
+  async listCountries() {
+    return CountriesService.getInstance().list()
+  }
+
+  async listCountryGroups() {
+    return CountriesService.getInstance().listGroups()
+  }
+
+  async extractPreflight(request: MapExtractRequest, signal: AbortSignal) {
+    const service = new CountryExtractService()
+    await CountriesService.getInstance().resolveCodes(request.countries)
+    const key = await service.latestBuild(signal)
+    return service.estimate(request, key, signal)
+  }
+
+  async extractRegion(
+    request: MapExtractRequest & { estimatedBytes?: number; estimatedBuildKey?: string }
+  ) {
+    const service = new CountryExtractService()
+    await CountriesService.getInstance().resolveCodes(request.countries)
+    const key = await service.latestBuild()
+    if (request.estimatedBuildKey && request.estimatedBuildKey !== key) {
+      throw new InvalidCountrySelection(
+        'A newer map build is available. Refresh the estimate before downloading.'
+      )
+    }
+    const plan = await service.plan(request, key)
+    if (!(await this.ensureBaseAssets()))
+      throw new Error('Base map assets could not be downloaded.')
+    const jobId = await RunExtractPmtilesJob.dispatch(plan, request.estimatedBytes)
+    return { filename: plan.filename, jobId }
+  }
 
   async listRegions() {
     const files = (await this.listAllMapStorageItems()).filter(
@@ -578,21 +615,33 @@ export class MapService implements IMapService {
       throw new Error('Invalid filename')
     }
 
-    const exists = await getFileStatsIfExists(fullPath)
-    if (!exists) {
-      throw new Error('not_found')
-    }
-
-    await deleteFileIfExists(fullPath)
-
-    // Clean up InstalledResource entry
     const parsed = CollectionManifestService.parseMapFilename(fileName)
-    if (parsed) {
-      await InstalledResource.query()
-        .where('resource_id', parsed.resource_id)
-        .where('resource_type', 'map')
-        .delete()
-      logger.info('[MapService] Deleted InstalledResource entry')
+    const ownership = new AbortController()
+    // Match the extractor's lock order and hold ownership through row deletion.
+    const region = parsed?.resource_id.startsWith('extract-')
+      ? await acquireDownloadLock(join(basePath, parsed.resource_id), ownership)
+      : undefined
+    try {
+      const fileLock = await acquireDownloadLock(fullPath, ownership)
+      try {
+        const exists = await getFileStatsIfExists(fullPath)
+        if (!exists) throw new Error('not_found')
+        ownership.signal.throwIfAborted()
+        await deleteFileIfExists(fullPath)
+        if (parsed) {
+          ownership.signal.throwIfAborted()
+          await InstalledResource.query()
+            .where('resource_id', parsed.resource_id)
+            .where('resource_type', 'map')
+            .where('file_path', fullPath)
+            .delete()
+          logger.info('[MapService] Deleted InstalledResource entry')
+        }
+      } finally {
+        await fileLock.release()
+      }
+    } finally {
+      await region?.release()
     }
   }
 

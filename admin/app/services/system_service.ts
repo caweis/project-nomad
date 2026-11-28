@@ -11,6 +11,11 @@ import fs from 'node:fs/promises'
 import path, { join } from 'path'
 import { getAllFilesystems, getFile } from '../utils/fs.js'
 import axios from 'axios'
+import { Agent as HttpAgent } from 'node:http'
+import { Agent as HttpsAgent } from 'node:https'
+import { safeRemoteLookup } from '../utils/safe_remote_lookup.js'
+import { assertNotPrivateUrl } from '../validators/common.js'
+import { validateSettingValue } from '../utils/setting_value.js'
 import env from '#start/env'
 import KVStore from '#models/kv_store'
 import { KV_STORE_SCHEMA, KVStoreKey } from '../../types/kv_store.js'
@@ -43,41 +48,67 @@ export class SystemService {
   }
 
   async getInternetStatus(): Promise<boolean> {
-    const DEFAULT_TEST_URL = 'https://1.1.1.1/cdn-cgi/trace'
-    const MAX_ATTEMPTS = 3
-
-    let testUrl = DEFAULT_TEST_URL
-    let customTestUrl = env.get('INTERNET_STATUS_TEST_URL')?.trim()
-
-    // check that customTestUrl is a valid URL, if provided
-    if (customTestUrl && customTestUrl !== '') {
+    const defaults = [
+      'https://1.1.1.1/cdn-cgi/trace',
+      'https://api.github.com',
+      'https://api.projectnomad.us',
+    ]
+    const environment = env.get('INTERNET_STATUS_TEST_URL')?.trim()
+    // An explicit environment override still works if the settings store is unavailable.
+    let configured = environment
+    if (!configured) {
       try {
-        new URL(customTestUrl)
-        testUrl = customTestUrl
-      } catch (error) {
-        logger.warn(
-          `Invalid INTERNET_STATUS_TEST_URL: ${customTestUrl}. Falling back to default URL.`
-        )
+        const saved = await KVStore.getValue('system.internetStatusTestUrl')
+        configured = saved?.trim() || undefined
+      } catch {
+        logger.warn('Could not read the saved internet test URL; using the default endpoints.')
       }
     }
-
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    let endpoints = defaults
+    if (configured) {
       try {
-        const res = await axios.get(testUrl, { timeout: 5000 })
-        return res.status === 200
-      } catch (error) {
-        logger.warn(
-          `Internet status check attempt ${attempt}/${MAX_ATTEMPTS} failed: ${error instanceof Error ? error.message : error}`
-        )
-
-        if (attempt < MAX_ATTEMPTS) {
-          // delay before next attempt
-          await new Promise((resolve) => setTimeout(resolve, 1000))
+        if (validateSettingValue('system.internetStatusTestUrl', configured)) {
+          throw new Error('Invalid probe URL')
         }
+        assertNotPrivateUrl(configured)
+        endpoints = [configured]
+      } catch {
+        logger.warn('Invalid internet status test URL; using the default endpoints.')
       }
     }
 
-    logger.warn('All internet status check attempts failed.')
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const controller = new AbortController()
+      const httpAgent = new HttpAgent({ lookup: safeRemoteLookup })
+      const httpsAgent = new HttpsAgent({ lookup: safeRemoteLookup })
+      try {
+        // Headers prove reachability. Do not download response bodies or follow redirects.
+        await Promise.any(
+          endpoints.map(async (url) => {
+            const response = await axios.get(url, {
+              timeout: 5000,
+              signal: controller.signal,
+              responseType: 'stream',
+              maxRedirects: 0,
+              // Trusted built-in hosts honor the operator's proxy settings.
+              // A saved custom destination uses guarded direct sockets.
+              ...(endpoints === defaults ? {} : { proxy: false as const, httpAgent, httpsAgent }),
+              validateStatus: () => true,
+            })
+            response.data.destroy()
+          })
+        )
+        return true
+      } catch {
+        logger.debug('Internet status probe attempt failed.')
+      } finally {
+        controller.abort()
+        httpAgent.destroy()
+        httpsAgent.destroy()
+      }
+      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 1000))
+    }
+    logger.warn('All internet status endpoints were unreachable.')
     return false
   }
 
@@ -284,6 +315,10 @@ export class SystemService {
     }
   }
 
+  getFilesystemSizes() {
+    return si.fsSize()
+  }
+
   async getSystemInfo(): Promise<SystemInformationResponse | undefined> {
     try {
       const [cpu, mem, os, currentLoad, fsSize, uptime, graphics] = await Promise.all([
@@ -291,7 +326,7 @@ export class SystemService {
         si.mem(),
         si.osInfo(),
         si.currentLoad(),
-        si.fsSize(),
+        this.getFilesystemSizes(),
         si.time(),
         si.graphics(),
       ])
@@ -470,7 +505,10 @@ export class SystemService {
     }
   }
 
-  async checkLatestVersion(force?: boolean): Promise<{
+  async checkLatestVersion(
+    force?: boolean,
+    options: { persist?: boolean } = {}
+  ): Promise<{
     success: boolean
     updateAvailable: boolean
     currentVersion: string
@@ -519,8 +557,10 @@ export class SystemService {
         : isNewerVersion(latestVersion, currentVersion.trim(), earlyAccess)
 
       // Cache the results in KVStore for frontend checks
-      await KVStore.setValue('system.updateAvailable', updateAvailable)
-      await KVStore.setValue('system.latestVersion', latestVersion)
+      if (options.persist !== false) {
+        await KVStore.setValue('system.updateAvailable', updateAvailable)
+        await KVStore.setValue('system.latestVersion', latestVersion)
+      }
 
       return {
         success: true,

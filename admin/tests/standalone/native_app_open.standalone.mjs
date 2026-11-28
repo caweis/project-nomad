@@ -106,3 +106,25 @@ for (const aiBackend of ['omlx', 'ollama']) {
     })
   }
 }
+
+for (const isCustom of [false, true]) {
+  test(`installed ${isCustom ? 'custom' : 'catalog'} apps wire logs and statistics to their handlers`, () => {
+    const previous = globalThis.window
+    globalThis.window = { location: { hostname: 'nomad.test' } }
+    try {
+      const record = { service_name: 'nomad_kiwix', friendly_name: 'Library', installed: true, status: 'running', ui_location: '8080', is_custom: isCustom }
+      const called = []
+      const card = SupplyDepotCard({ record, isNativeOllama: true, pins: {}, isOnline: false, isInstalling: false, loading: false,
+        handlers: { onViewLogs: (row) => called.push(['logs', row]), onViewStats: (row) => called.push(['stats', row]) },
+      })
+      const menu = descendants(card).find((node) => Array.isArray(node.props.items))
+      assert.ok(menu)
+      const logs = menu.props.items.find((item) => item.label === 'Logs')
+      const stats = menu.props.items.find((item) => item.label === 'Resource usage')
+      assert.ok(logs, 'Logs must be available for installed containers')
+      assert.ok(stats, 'Statistics must have a production UI caller')
+      logs.onClick(); stats.onClick()
+      assert.deepEqual(called, [['logs', record], ['stats', record]])
+    } finally { globalThis.window = previous }
+  })
+}

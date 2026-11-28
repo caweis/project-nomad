@@ -33,7 +33,13 @@ import router from '@adonisjs/core/services/router'
 import transmit from '@adonisjs/transmit/services/main'
 import { middleware } from './kernel.js'
 
+const OpenApiController = () => import('#controllers/openapi_controller')
+
 transmit.registerRoutes()
+
+router.get('/api/openapi.json', [OpenApiController, 'spec'])
+router.get('/reference', [OpenApiController, 'reference'])
+router.get('/reference/assets/standalone.js', [OpenApiController, 'standalone'])
 
 router.get('/', [HomeController, 'index'])
 router.get('/home', [HomeController, 'home'])
@@ -212,6 +218,12 @@ router
   .group(() => {
     router.get('/regions', [MapsController, 'listRegions'])
     router.get('/styles', [MapsController, 'styles'])
+    router.get('/countries', [MapsController, 'listCountries'])
+    router.get('/country-groups', [MapsController, 'listCountryGroups'])
+    router
+      .post('/extract-preflight', [MapsController, 'extractPreflight'])
+      .use(middleware.localNetworkOnly())
+    router.post('/extract', [MapsController, 'extractRegion']).use(middleware.localNetworkOnly())
     router.get('/curated-collections', [MapsController, 'listCuratedCollections'])
     router.post('/fetch-latest-collections', [MapsController, 'fetchLatestCollections'])
     router.post('/download-base-assets', [MapsController, 'downloadBaseAssets'])
@@ -325,6 +337,10 @@ router
     router.get('/active-jobs', [RagController, 'getActiveJobs'])
     router.get('/job-status', [RagController, 'getJobStatus'])
     router.post('/sync', [RagController, 'scanAndSync'])
+    router.post('/re-embed-all', [RagController, 'reembedAll']).use(middleware.localNetworkOnly())
+    router
+      .post('/reset-and-rebuild', [RagController, 'resetAndRebuild'])
+      .use(middleware.localNetworkOnly())
     router.get('/collections', [RagController, 'getKnowledgeCollections'])
     router.post('/update-collection', [RagController, 'updateFileCollection'])
     router.post('/rename-collection', [RagController, 'renameKnowledgeCollection'])

@@ -11,6 +11,7 @@ export const SETTINGS_KEYS: KVStoreKey[] = [
   'rag.enabled',
   'rag.minRelevance',
   'rag.relevanceCheck',
+  'system.internetStatusTestUrl',
   'system.earlyAccess',
   'ai.assistantCustomName',
   'ai.autoThinking',

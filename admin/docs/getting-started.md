@@ -128,10 +128,13 @@ View maps without internet. Download the regions you need before going offline.
 2. Navigate by dragging and zooming
 3. Search for locations using the search bar
 
-**To add more map regions:**
-1. Go to **Settings → Maps Manager**
-2. Select the regions you need
-3. Click Download
+**To download a country map**
+
+1. Open **Settings → Maps Manager** while online and click **Choose countries**.
+2. Select countries or a continent. Set the maximum zoom and check the size estimate.
+3. Click **Start download**. You can follow or cancel the download under **Active Downloads**. When it finishes, open **Maps** to use it offline.
+
+You can also download a curated region or supply a custom PMTiles URL in Maps Manager.
 
 **Tip:** Download maps for areas you travel to frequently, plus neighboring regions just in case.
 

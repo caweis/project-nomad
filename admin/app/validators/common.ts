@@ -1,3 +1,4 @@
+import { EXTRACT_MIN_ZOOM, EXTRACT_MAX_ZOOM } from '../../constants/map_regions.js'
 import vine from '@vinejs/vine'
 import ipaddr from 'ipaddr.js'
 
@@ -159,5 +160,32 @@ export const applyContentUpdateValidator = vine.compile(resourceUpdateInfoBase)
 export const applyAllContentUpdatesValidator = vine.compile(
   vine.object({
     updates: vine.array(resourceUpdateInfoBase).minLength(1),
+  })
+)
+
+const countryCodeSchema = vine
+  .string()
+  .trim()
+  .toUpperCase()
+  .regex(/^[A-Z]{2}$/)
+
+const countriesArraySchema = vine.array(countryCodeSchema).minLength(1).maxLength(300)
+
+export const mapExtractPreflightValidator = vine.compile(
+  vine.object({
+    countries: countriesArraySchema.clone(),
+    maxzoom: vine.number().withoutDecimals().min(EXTRACT_MIN_ZOOM).max(EXTRACT_MAX_ZOOM).optional(),
+  })
+)
+
+export const mapExtractValidator = vine.compile(
+  vine.object({
+    countries: countriesArraySchema.clone(),
+    maxzoom: vine.number().withoutDecimals().min(EXTRACT_MIN_ZOOM).max(EXTRACT_MAX_ZOOM).optional(),
+    estimatedBuildKey: vine
+      .string()
+      .regex(/^\d{8}\.pmtiles$/)
+      .optional(),
+    estimatedBytes: vine.number().withoutDecimals().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   })
 )

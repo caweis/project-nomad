@@ -81,6 +81,9 @@ export type RunStamp = {
   embeddingModel: string
   topK: number
   scoreThreshold: number
+  // Absent in reports written before the relevance-floor port.
+  minFinalScore?: number
+  judgeModel?: string | null
 }
 
 export function stampsMatch(a: RunStamp, b: RunStamp): boolean {
@@ -88,10 +91,12 @@ export function stampsMatch(a: RunStamp, b: RunStamp): boolean {
     a.collection === b.collection &&
     a.embeddingModel === b.embeddingModel &&
     a.topK === b.topK &&
-    a.scoreThreshold === b.scoreThreshold
+    a.scoreThreshold === b.scoreThreshold &&
+    (a.minFinalScore ?? 0) === (b.minFinalScore ?? 0) &&
+    (a.judgeModel ?? null) === (b.judgeModel ?? null)
   )
 }
 
 export function describeStamp(s: RunStamp): string {
-  return `collection=${s.collection} model=${s.embeddingModel} k=${s.topK} threshold=${s.scoreThreshold}`
+  return `collection=${s.collection} model=${s.embeddingModel} k=${s.topK} threshold=${s.scoreThreshold} finalFloor=${s.minFinalScore ?? 0} judge=${s.judgeModel ?? 'off'}`
 }

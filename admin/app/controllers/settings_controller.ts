@@ -1,3 +1,4 @@
+import { isLocalNetworkRequest } from '../middleware/local_network_only_middleware.js'
 import KVStore from '#models/kv_store';
 import { BenchmarkService } from '#services/benchmark_service';
 import { DockerService } from '#services/docker_service';
@@ -8,6 +9,7 @@ import { getSettingSchema, updateSettingSchema, validateSettingValue } from '#va
 import env from '#start/env';
 import { inject } from '@adonisjs/core';
 import type { HttpContext } from '@adonisjs/core/http'
+import { assertNotPrivateUrl } from '../validators/common.js'
 import { normalizeCustomUrl } from '../../util/custom_url.js'
 
 @inject()
@@ -209,7 +211,11 @@ export default class SettingsController {
 
   async advanced({ inertia }: HttpContext) {
     return inertia.render('settings/advanced', {
-      advanced: { serviceLogsUrl: (await KVStore.getValue('ui.serviceLogsUrl')) ?? '' },
+      advanced: {
+        serviceLogsUrl: (await KVStore.getValue('ui.serviceLogsUrl')) ?? '',
+        internetStatusTestUrl: (await KVStore.getValue('system.internetStatusTestUrl')) ?? '',
+        internetStatusTestUrlEnvOverride: Boolean(env.get('INTERNET_STATUS_TEST_URL')?.trim()),
+      },
     })
   }
 
@@ -223,16 +229,39 @@ export default class SettingsController {
 
   async updateSetting({ request, response }: HttpContext) {
     const reqData = await request.validateUsing(updateSettingSchema)
+    if (
+      reqData.key === 'system.internetStatusTestUrl' &&
+      !isLocalNetworkRequest(request).permitted
+    ) {
+      return response.status(403).send({
+        success: false,
+        message: 'Change the internet test URL from a device on your local network.',
+      })
+    }
     // Per-key value-format check (HH:MM windows, cool-off range, byte cap)
     // beyond the generic key-enum validation — reject before persisting.
     const valueError = validateSettingValue(reqData.key, reqData.value)
     if (valueError) {
       return response.status(422).send({ success: false, message: valueError })
     }
+    if (reqData.key === 'system.internetStatusTestUrl' && reqData.value?.toString().trim()) {
+      try {
+        assertNotPrivateUrl(String(reqData.value).trim())
+      } catch {
+        return response.status(422).send({
+          success: false,
+          message: 'Test URL cannot use localhost or a link-local address.',
+        })
+      }
+    }
     // Normalize the stored href as well as the form input. Whitespace-only
     // API values must clear the override just like an empty form field.
     const value =
-      reqData.key === 'ui.serviceLogsUrl' ? normalizeCustomUrl(reqData.value) : reqData.value
+      reqData.key === 'ui.serviceLogsUrl'
+        ? normalizeCustomUrl(reqData.value)
+        : reqData.key === 'system.internetStatusTestUrl'
+          ? String(reqData.value ?? '').trim()
+          : reqData.value
     await this.systemService.updateSetting(reqData.key, value)
     return response.status(200).send({ success: true, message: 'Setting updated successfully' })
   }

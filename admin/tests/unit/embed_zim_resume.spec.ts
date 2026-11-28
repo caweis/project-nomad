@@ -1,3 +1,4 @@
+import { useGenerationDatabase } from '../helpers/kb_generation_database.js'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import { Archive } from '@openzim/libzim'
@@ -108,6 +109,7 @@ async function withIsolatedDependencies(
 }
 
 test.group('ZIM continuation jobs', (group) => {
+  group.each.setup(useGenerationDatabase)
   group.setup(() => {
     const level = logger.level
     logger.level = 'silent'

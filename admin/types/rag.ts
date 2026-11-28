@@ -28,11 +28,19 @@ export type StoredFileInfo = {
   /** True when `source` lives under the user-uploads directory. Drives which
    * rows offer view/download in the UI. */
   isUserUpload: boolean
+  isBuiltinDoc?: boolean
   /** Subject/category tag, or null if uncategorized. */
   collection: string | null
   /** Whether search may use this file. Switching it off keeps its vectors and
    * never re-embeds; see app/utils/kb_active.ts (upstream f1624228). */
   active: boolean
+}
+
+export type KbRecoveryMode = 'reembed' | 'reset'
+export type KbRecoveryResult = {
+  status: 'queued' | 'busy' | 'cancelled' | 'failed'
+  message: string
+  filesQueued: number
 }
 
 export type ProcessAndEmbedFileResponse = {

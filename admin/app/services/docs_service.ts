@@ -112,6 +112,7 @@ export class DocsService {
   }
 
   private static readonly TITLE_OVERRIDES: Record<string, string> = {
+    'api-reference': 'API Reference',
     'faq': 'FAQ',
     'mac-ai-assistant': 'AI & Local Models',
   }

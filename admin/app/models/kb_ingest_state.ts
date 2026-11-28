@@ -1,3 +1,4 @@
+import type { TransactionClientContract } from '@adonisjs/lucid/types/database'
 import { DateTime } from 'luxon'
 import { BaseModel, column, SnakeCaseNamingStrategy } from '@adonisjs/lucid/orm'
 import type { KbIngestStateValue } from '../../types/kb_ingest_state.js'
@@ -49,15 +50,31 @@ export default class KbIngestState extends BaseModel {
   @column.dateTime({ autoCreate: true, autoUpdate: true })
   declare updated_at: DateTime
 
-  static async getOrCreate(filePath: string, collection?: string): Promise<KbIngestState> {
+  static async getOrCreate(
+    filePath: string,
+    collection?: string,
+    trx?: TransactionClientContract
+  ): Promise<KbIngestState> {
     return this.firstOrCreate(
       { file_path: filePath },
-      { file_path: filePath, state: 'pending_decision', chunks_embedded: 0, collection: collection ?? null, active: true }
+      {
+        file_path: filePath,
+        state: 'pending_decision',
+        chunks_embedded: 0,
+        collection: collection ?? null,
+        active: true,
+      },
+      { client: trx }
     )
   }
 
-  static async markIndexed(filePath: string, chunksEmbedded: number, collection?: string): Promise<void> {
-    const row = await this.getOrCreate(filePath, collection)
+  static async markIndexed(
+    filePath: string,
+    chunksEmbedded: number,
+    collection?: string,
+    trx?: TransactionClientContract
+  ): Promise<void> {
+    const row = await this.getOrCreate(filePath, collection, trx)
     row.state = 'indexed'
     row.chunks_embedded = chunksEmbedded
     row.last_error = null
@@ -65,8 +82,12 @@ export default class KbIngestState extends BaseModel {
     await row.save()
   }
 
-  static async markFailed(filePath: string, errorMessage: string): Promise<void> {
-    const row = await this.getOrCreate(filePath)
+  static async markFailed(
+    filePath: string,
+    errorMessage: string,
+    trx?: TransactionClientContract
+  ): Promise<void> {
+    const row = await this.getOrCreate(filePath, undefined, trx)
     row.state = 'failed'
     row.last_error = errorMessage.slice(0, LAST_ERROR_MAX_LEN)
     await row.save()

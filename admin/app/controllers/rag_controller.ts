@@ -6,6 +6,7 @@ import app from '@adonisjs/core/services/app'
 import { randomBytes } from 'node:crypto'
 import { sanitizeFilename } from '../utils/fs.js'
 import { deleteFileSchema, embedFileSchema, estimateBatchSchema, getJobStatusSchema } from '#validators/rag'
+import KbIngestState from '#models/kb_ingest_state'
 import KbRatioRegistry from '#models/kb_ratio_registry'
 import { basename } from 'node:path'
 import logger from '@adonisjs/core/services/logger'
@@ -30,9 +31,14 @@ export default class RagController {
     const fileName = `${sanitizedName}-${randomSuffix}.${uploadedFile.extname || 'txt'}`
     const fullPath = app.makePath(RagService.UPLOADS_STORAGE_PATH, fileName)
 
-    await uploadedFile.move(app.makePath(RagService.UPLOADS_STORAGE_PATH), {
-      name: fileName,
-    })
+    // Discovery can see the final path as soon as the move completes.
+    if (collection) await KbIngestState.getOrCreate(fullPath, collection)
+    try {
+      await uploadedFile.move(app.makePath(RagService.UPLOADS_STORAGE_PATH), { name: fileName })
+    } catch (error) {
+      if (collection) await KbIngestState.remove(fullPath)
+      throw error
+    }
 
     // Dispatch background job for embedding
     const result = await EmbedFileJob.dispatch({
@@ -215,6 +221,36 @@ export default class RagController {
     } catch (error) {
       logger.error({ err: error }, '[RagController] Error scanning and syncing storage')
       return response.status(500).json({ error: 'Error scanning and syncing storage' })
+    }
+  }
+
+  public async reembedAll(ctx: HttpContext) {
+    if (ctx.request.body()?.confirmed !== true) {
+      return ctx.response.status(422).json({ error: 'Confirm Re-embed all to continue.' })
+    }
+    return await this.runRecovery(ctx, 'reembed')
+  }
+
+  public async resetAndRebuild(ctx: HttpContext) {
+    if (ctx.request.body()?.confirmation !== 'RESET') {
+      return ctx.response
+        .status(422)
+        .json({ error: 'Type RESET to confirm the search index reset.' })
+    }
+    return await this.runRecovery(ctx, 'reset')
+  }
+
+  private async runRecovery({ response }: HttpContext, mode: 'reset' | 'reembed') {
+    const controller = new AbortController()
+    const cancel = () => controller.abort()
+    response.response.once('close', cancel)
+    if (response.response.destroyed) cancel()
+    try {
+      const result = await this.ragService.recoverIndex(mode, controller.signal)
+      const codes = { queued: 202, busy: 409, failed: 503, cancelled: 409 }
+      return response.status(codes[result.status]).json(result)
+    } finally {
+      response.response.off('close', cancel)
     }
   }
 }

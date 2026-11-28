@@ -95,3 +95,15 @@ export function toRetrievedChunk(result: RerankedRAGResult) {
     },
   }
 }
+
+/** Keep source filters consistent with the text normalization used by stored points. */
+export function sanitizeVectorText(text: string): string {
+  return (
+    text
+      // Keep the legacy source spelling for existing Qdrant payloads.
+      // eslint-disable-next-line no-control-regex -- strip the control bytes stored by the legacy normalizer
+      .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+      .replace(/[\uD800-\uDFFF]/g, '')
+      .trim()
+  )
+}

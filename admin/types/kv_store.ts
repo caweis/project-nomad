@@ -19,6 +19,7 @@ export const KV_STORE_SCHEMA = {
   'rag.relevanceCheck': 'boolean',
   'system.updateAvailable':     'boolean',
   'system.latestVersion':       'string',
+  'system.internetStatusTestUrl': 'string',
   'system.earlyAccess':         'boolean',
   'ui.hasVisitedEasySetup':     'boolean',
   // Night Ops theme preference ('light' | 'dark'); synced cross-device from the

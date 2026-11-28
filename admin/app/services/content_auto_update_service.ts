@@ -8,6 +8,7 @@ import { isCooloffElapsed } from '../utils/auto_update_cooloff.js'
 import { isContentUpdateEligible } from '../utils/content_update_eligibility.js'
 import { recordResourceUpdateFailure } from '../utils/content_auto_update_backoff.js'
 import { MAX_CONSECUTIVE_FAILURES } from '../utils/auto_update_backoff.js'
+import type { UpdatePreview, UpdatePreviewItem } from '../utils/update_preview.js'
 import type { ResourceUpdateInfo } from '../../types/collections.js'
 
 const DEFAULT_WINDOW_START = '02:00'
@@ -19,6 +20,11 @@ export interface ContentAutoUpdateRunResult {
   applied: string[]
   detail?: string
 }
+
+type OfferState = Pick<
+  InstalledResource,
+  'available_update_version' | 'available_update_size_bytes' | 'available_update_first_seen_at'
+>
 
 /**
  * Opt-in automatic content (ZIM/map) updates. Runs hourly; only acts when the
@@ -32,14 +38,34 @@ export interface ContentAutoUpdateRunResult {
 export class ContentAutoUpdateService {
   private collectionUpdateService = new CollectionUpdateService()
 
+  async dryRun(now: DateTime = DateTime.now()): Promise<UpdatePreview> {
+    const items: UpdatePreviewItem[] = []
+    const result = await this.evaluate(now, items)
+    return {
+      status: result.status === 'applied' ? 'eligible' : result.status,
+      detail: result.detail,
+      items,
+    }
+  }
+
   async run(now: DateTime = DateTime.now()): Promise<ContentAutoUpdateRunResult> {
+    const result = await this.evaluate(now)
+    if (result.status === 'check-failed')
+      await KVStore.setValue('contentAutoUpdate.lastError', result.detail ?? '')
+    return this.finish(result, now)
+  }
+
+  private async evaluate(
+    now: DateTime,
+    preview?: UpdatePreviewItem[]
+  ): Promise<ContentAutoUpdateRunResult> {
     const enabled = await KVStore.getValue('contentAutoUpdate.enabled')
-    if (enabled !== true) return this.finish({ status: 'disabled', applied: [] }, now)
+    if (enabled !== true) return { status: 'disabled', applied: [] }
 
     const windowStart = (await KVStore.getValue('contentAutoUpdate.windowStart')) || DEFAULT_WINDOW_START
     const windowEnd = (await KVStore.getValue('contentAutoUpdate.windowEnd')) || DEFAULT_WINDOW_END
     if (!isWithinWindow(windowStart, windowEnd, now)) {
-      return this.finish({ status: 'outside-window', applied: [] }, now)
+      return { status: 'outside-window', applied: [] }
     }
 
     const cooloffHours = this.numKV(await KVStore.getValue('contentAutoUpdate.cooloffHours'), DEFAULT_COOLOFF_HOURS)
@@ -50,42 +76,70 @@ export class ContentAutoUpdateService {
     const result = await this.collectionUpdateService.checkForUpdates()
     if (result.error) {
       logger.error(`[ContentAutoUpdate] update check failed: ${result.error}`)
-      await KVStore.setValue('contentAutoUpdate.lastError', result.error)
-      return this.finish({ status: 'check-failed', applied: [], detail: result.error }, now)
+      return { status: 'check-failed', applied: [], detail: result.error }
     }
-    const byId = new Map(result.updates.map((u) => [u.resource_id, u]))
+    const byResource = new Map(
+      result.updates.map((update) => [`${update.resource_type}:${update.resource_id}`, update])
+    )
 
     const installed = await InstalledResource.query()
 
     // 2. Reconcile the cool-off anchor: stamp first-seen on a newly-offered
     //    version, clear it when an update is no longer offered.
+    const changedOffers = new Map<number, OfferState>()
     for (const res of installed) {
-      await this.reconcileFirstSeen(res, byId.get(res.resource_id) ?? null, now)
+      const change = this.firstSeenChange(
+        res,
+        byResource.get(`${res.resource_type}:${res.resource_id}`) ?? null,
+        now
+      )
+      if (!change) continue
+      changedOffers.set(res.id, change)
+      if (!preview) await res.merge(change).save()
     }
 
     // 3. Apply each eligible update through the hardened RunDownloadJob path.
     const applied: string[] = []
     for (const res of installed) {
-      const update = byId.get(res.resource_id)
-      if (!update) continue
+      const target = `${res.resource_type === 'map' ? 'Map' : 'Library'}: ${res.resource_id}`
+      const update = byResource.get(`${res.resource_type}:${res.resource_id}`)
+      if (!update) {
+        preview?.push({ target, eligible: false, reason: 'no update offered' })
+        continue
+      }
+      const offer = changedOffers.get(res.id) ?? res
       const eligibility = isContentUpdateEligible({
-        cooloffElapsed: isCooloffElapsed(res.available_update_first_seen_at, cooloffHours, now),
+        cooloffElapsed: isCooloffElapsed(offer.available_update_first_seen_at, cooloffHours, now),
         consecutiveFailures: res.auto_update_consecutive_failures ?? 0,
         disabledReason: res.auto_update_disabled_reason,
-        sizeBytes: res.available_update_size_bytes,
+        sizeBytes: offer.available_update_size_bytes,
         bytesUsedThisWindow: bytesUsed,
         maxBytesPerWindow: maxBytes,
         maxFailures: MAX_CONSECUTIVE_FAILURES,
       })
-      if (!eligibility.eligible) continue
+      if (!eligibility.eligible) {
+        preview?.push({ target, eligible: false, reason: eligibility.reason })
+        continue
+      }
+      if (preview) {
+        preview.push({
+          target,
+          eligible: true,
+          reason: `${res.version} → ${update.latest_version}`,
+        })
+        applied.push(res.resource_id)
+        // Reserve the predicted bytes only within this observation.
+        bytesUsed += offer.available_update_size_bytes ?? 0
+        continue
+      }
 
       const applyResult = await this.collectionUpdateService.applyUpdate(
-        { ...update, size_bytes: res.available_update_size_bytes ?? undefined },
+        { ...update, size_bytes: offer.available_update_size_bytes ?? undefined },
         { auto: true }
       )
       if (applyResult.success) {
         applied.push(res.resource_id)
-        bytesUsed += res.available_update_size_bytes ?? 0
+        bytesUsed += offer.available_update_size_bytes ?? 0
       } else {
         // Dispatch failed to even enqueue — no job will run, so record the
         // failure here (the job/worker only see jobs that actually started).
@@ -93,31 +147,30 @@ export class ContentAutoUpdateService {
       }
     }
 
-    await this.writeWindowBudget(bytesUsed, windowResetAt)
-    return this.finish(
-      { status: applied.length ? 'applied' : 'no-eligible-updates', applied },
-      now
-    )
+    if (!preview) await this.writeWindowBudget(bytesUsed, windowResetAt)
+    return { status: applied.length ? 'applied' : 'no-eligible-updates', applied }
   }
 
-  private async reconcileFirstSeen(
+  private firstSeenChange(
     res: InstalledResource,
     update: ResourceUpdateInfo | null,
     now: DateTime
-  ): Promise<void> {
-    if (update) {
-      if (res.available_update_version !== update.latest_version) {
-        res.available_update_version = update.latest_version
-        res.available_update_size_bytes = update.size_bytes ?? null
-        res.available_update_first_seen_at = now
-        await res.save()
+  ): OfferState | null {
+    if (update && res.available_update_version !== update.latest_version) {
+      return {
+        available_update_version: update.latest_version,
+        available_update_size_bytes: update.size_bytes ?? null,
+        available_update_first_seen_at: now,
       }
-    } else if (res.available_update_version !== null) {
-      res.available_update_version = null
-      res.available_update_size_bytes = null
-      res.available_update_first_seen_at = null
-      await res.save()
     }
+    if (!update && res.available_update_version !== null) {
+      return {
+        available_update_version: null,
+        available_update_size_bytes: null,
+        available_update_first_seen_at: null,
+      }
+    }
+    return null
   }
 
   /** Read the rolling per-window byte budget, resetting it once the window lapses (24h). */

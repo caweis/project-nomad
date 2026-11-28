@@ -12,6 +12,7 @@ import { decideBackoff, MAX_CONSECUTIVE_FAILURES } from '../utils/auto_update_ba
 import { isNewerVersion, parseMajorVersion } from '../utils/version.js'
 import { resolveHostArch } from '../utils/host_arch.js'
 import { buildUpdatedImageRef } from '../utils/image_ref.js'
+import type { UpdatePreview, UpdatePreviewItem } from '../utils/update_preview.js'
 import { checkImageDiskSpace } from '../utils/image_disk_preflight.js'
 
 const DEFAULT_WINDOW_START = '02:00'
@@ -44,20 +45,35 @@ export class AppAutoUpdateService {
   private registryService = new ContainerRegistryService()
   private systemService = new SystemService(this.dockerService)
 
+  async dryRun(now: DateTime = DateTime.now()): Promise<UpdatePreview> {
+    const items: UpdatePreviewItem[] = []
+    const result = await this.evaluate(now, items)
+    return { status: result.status === 'applied' ? 'eligible' : result.status, items }
+  }
+
   async run(now: DateTime = DateTime.now()): Promise<AppAutoUpdateRunResult> {
+    const result = await this.evaluate(now)
+    return this.finish(result.status, result.applied, now)
+  }
+
+  private async evaluate(
+    now: DateTime,
+    preview?: UpdatePreviewItem[]
+  ): Promise<AppAutoUpdateRunResult> {
     const master = await KVStore.getValue('appAutoUpdate.enabled')
-    if (master !== true) return this.finish('disabled', [], now)
+    if (master !== true) return { status: 'disabled', applied: [] }
 
     const windowStart = (await KVStore.getValue('autoUpdate.windowStart')) || DEFAULT_WINDOW_START
     const windowEnd = (await KVStore.getValue('autoUpdate.windowEnd')) || DEFAULT_WINDOW_END
-    if (!isWithinWindow(windowStart, windowEnd, now)) return this.finish('outside-window', [], now)
+    if (!isWithinWindow(windowStart, windowEnd, now))
+      return { status: 'outside-window', applied: [] }
 
     const cooloffHours = this.numKV(await KVStore.getValue('autoUpdate.cooloffHours'), DEFAULT_COOLOFF_HOURS)
 
     // installed AND opted-in (per-app toggle); master + window already gated.
-    const services = await Service.query()
-      .where('installed', true)
-      .where('auto_update_enabled', true)
+    const query = Service.query().where('installed', true)
+    if (!preview) query.where('auto_update_enabled', true)
+    const services = await query
 
     // Resolved once (not per app) — the disk pre-flight needs it to size the
     // correct platform manifest.
@@ -74,7 +90,7 @@ export class AppAutoUpdateService {
 
       const eligibility = isAppAutoUpdateEligible({
         masterEnabled: true,
-        perAppEnabled: true,
+        perAppEnabled: Boolean(svc.auto_update_enabled),
         withinWindow: true,
         hasUpdate,
         sameMajor,
@@ -83,7 +99,10 @@ export class AppAutoUpdateService {
         disabledReason: svc.auto_update_disabled_reason,
         maxFailures: MAX_CONSECUTIVE_FAILURES,
       })
-      if (!eligibility.eligible) continue
+      if (!eligibility.eligible) {
+        preview?.push({ target: svc.service_name, eligible: false, reason: eligibility.reason })
+        continue
+      }
 
       // Disk pre-flight: if there isn't room for the pull, skip this app WITHOUT
       // counting a failure. Low disk is environmental and self-healing (like an
@@ -94,12 +113,25 @@ export class AppAutoUpdateService {
       const diskBlocker = await checkImageDiskSpace({
         image: buildUpdatedImageRef(svc.container_image, available!),
         hostArch,
+        filesystemOnly: Boolean(preview),
         containerRegistryService: this.registryService,
         systemService: this.systemService,
         warn: (m) => logger.warn(m),
       })
       if (diskBlocker) {
+        preview?.push({ target: svc.service_name, eligible: false, reason: diskBlocker.reason })
         logger.warn(`[AppAutoUpdate] ${svc.service_name} update skipped: ${diskBlocker.reason}`)
+        continue
+      }
+
+      if (preview) {
+        const hostManaged = DockerService.nativeUpdateBlocker(svc.service_name)
+        preview.push({
+          target: svc.service_name,
+          eligible: !hostManaged,
+          reason: hostManaged ?? `${current} → ${available}`,
+        })
+        if (!hostManaged) applied.push(svc.service_name)
         continue
       }
 
@@ -116,7 +148,7 @@ export class AppAutoUpdateService {
       }
     }
 
-    return this.finish(applied.length ? 'applied' : 'no-eligible-updates', applied, now)
+    return { status: applied.length ? 'applied' : 'no-eligible-updates', applied }
   }
 
   private async recordSuccess(svc: Service): Promise<void> {

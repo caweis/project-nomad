@@ -22,6 +22,40 @@ export type MapLayer = {
   [key: string]: any
 }
 
+/** ISO 3166-1 alpha-2 country code (e.g. "DE", "FR", "US"). */
+export type CountryCode = string
+
+export type Country = {
+  code: CountryCode
+  code3: string
+  name: string
+  continent: string
+  subregion: string
+  population: number
+}
+
+export type CountryGroup = {
+  id: string
+  name: string
+  description: string
+  countries: CountryCode[]
+}
+
+export type MapExtractRequest = {
+  countries: CountryCode[]
+  maxzoom?: number
+}
+
+export type MapExtractPreflight = {
+  tiles: number
+  bytes: number
+  source: {
+    url: string
+    date: string
+    key: string
+  }
+}
+
 // Map markers (upstream a01aa5dc). Field names are the API's (snake_case); the
 // marker hook maps them to its own camelCase MapMarker.
 export type CreateMapMarkerPayload = {

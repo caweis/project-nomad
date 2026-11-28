@@ -1,16 +1,21 @@
+import { useGenerationDatabase } from '../helpers/kb_generation_database.js'
 import { test } from '@japa/runner'
 import { RagService } from '../../app/services/rag_service.js'
 import { EmbedFileJob } from '../../app/jobs/embed_file_job.js'
 import { QueueService } from '../../app/services/queue_service.js'
 import { STABLE_VECTOR_ID_SCHEME } from '../../util/embed_jobs.js'
 
-test.group('embedding retry idempotence', () => {
+test.group('embedding retry idempotence', (group) => {
+  group.each.setup(useGenerationDatabase)
   test('repeated dispatch for one batch enqueues the same continuation job', async ({ assert }) => {
     const original = QueueService.getInstance
     const added: Array<{ data: any; options: any }> = []
     ;(QueueService as any).getInstance = () => ({
       getQueue: () => ({
+        toKey: (key: string) => key,
+        client: Promise.resolve({ get: async () => null }),
         getJob: async () => undefined,
+        getJobs: async () => [],
         add: async (_name: string, data: any, options: any) => {
           added.push({ data, options })
           return { id: options.jobId }
@@ -59,7 +64,7 @@ test.group('embedding retry idempotence', () => {
     const service = new RagService({} as any, ollama as any)
     ;(service as any).embeddingModelVerified = true
     ;(service as any)._ensureCollection = async () => undefined
-    ;(service as any).sourceActive = async () => true
+    ;(service as any).sourcePolicy = async () => ({ active: true, collection: null })
     ;(service as any).qdrant = {
       upsert: async (
         _collection: string,
