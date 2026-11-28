@@ -21,7 +21,7 @@ test.group('bundled collection catalogs', () => {
     const medicine = resources.find((resource) => resource.id === 'wikipedia_en_medicine_maxi')
     const bash = resources.find((resource) => resource.id === 'devdocs_en_bash')
 
-    assert.equal(spec.spec_version, '2026-11-24')
+    assert.equal(spec.spec_version, '2026-11-28')
     assert.equal(medicine?.version, '2026-10')
     assert.equal(medicine?.size_mb, 1778)
     assert.match(medicine?.url ?? '', /wikipedia_en_medicine_maxi_2026-10\.zim$/)
@@ -51,7 +51,7 @@ test.group('bundled collection catalogs', () => {
     )
     assert.equal(military?.size_mb, 62)
     assert.isFalse(resources.some((resource) => resource.id === 'fas-military-medicine_en'))
-    assert.equal(spec.spec_version, '2026-11-24')
+    assert.equal(spec.spec_version, '2026-11-28')
   })
 
   test('all five renamed books keep their former IDs after catalog validation', async ({

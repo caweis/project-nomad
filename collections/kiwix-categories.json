@@ -1,5 +1,5 @@
 {
-  "spec_version": "2026-11-24",
+  "spec_version": "2026-11-28",
   "categories": [
     {
       "name": "Medicine",
@@ -235,11 +235,11 @@
             },
             {
               "id": "100r.co_en_all",
-              "version": "2026-06",
+              "version": "2026-11",
               "title": "Hundred Rabbits",
               "description": "Field notes on low-tech living - solar power, water, food, and repair from a decade off-grid",
-              "url": "https://download.kiwix.org/zim/zimit/100r.co_en_all_2026-06.zim",
-              "size_mb": 172
+              "url": "https://download.kiwix.org/zim/zimit/100r.co_en_all_2026-11.zim",
+              "size_mb": 170
             },
             {
               "id": "gutenberg_en_lcc-u",
