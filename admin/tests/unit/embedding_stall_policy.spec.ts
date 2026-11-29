@@ -1,3 +1,4 @@
+import { useGenerationDatabase } from '../helpers/kb_generation_database.js'
 import { EventEmitter } from 'node:events'
 import { test } from '@japa/runner'
 import QueueWork from '../../commands/queue/work.js'
@@ -36,6 +37,7 @@ async function withFailureListener(
   }) => Promise<void>,
   options: { queueName?: string; databaseError?: Error } = {}
 ) {
+  const close = await useGenerationDatabase()
   const command = Object.create(QueueWork.prototype) as any
   const errors: string[] = []
   Object.defineProperty(command, 'logger', {
@@ -62,6 +64,7 @@ async function withFailureListener(
     })
   } finally {
     KbIngestState.markFailed = originalMarkFailed
+    await close()
   }
 }
 

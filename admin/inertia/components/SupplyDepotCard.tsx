@@ -21,6 +21,7 @@ export interface SupplyDepotCardHandlers {
   onEditCustom: (record: ServiceSlim) => void
   onPullLatest: (record: ServiceSlim) => void
   onViewLogs: (record: ServiceSlim) => void
+  onViewStats: (record: ServiceSlim) => void
   onDeleteCustom: (record: ServiceSlim) => void
   onToggleAutoUpdate: (record: ServiceSlim, enabled: boolean) => void
   onTogglePin: (record: ServiceSlim, pinned: boolean) => void
@@ -138,15 +139,14 @@ export default function SupplyDepotCard({
             onClick: () => handlers.onPullLatest(record),
             disabled: loading || !isOnline,
           },
-          {
-            kind: 'action',
-            icon: 'IconFileText',
-            label: 'Logs',
-            onClick: () => handlers.onViewLogs(record),
-            disabled: loading,
-          },
+
         )
       }
+
+      items.push(
+        { kind: 'action', icon: 'IconFileText', label: 'Logs', onClick: () => handlers.onViewLogs(record), disabled: loading },
+        { kind: 'action', icon: 'IconActivity', label: 'Resource usage', onClick: () => handlers.onViewStats(record), disabled: loading },
+      )
 
       items.push({
         kind: 'toggle',

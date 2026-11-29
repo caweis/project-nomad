@@ -48,6 +48,7 @@
     "@japa/assert": "^4.0.1",
     "@japa/plugin-adonisjs": "^4.0.0",
     "@japa/runner": "^4.2.0",
+    "@scalar/api-reference": "1.85.0",
     "@swc/core": "1.11.24",
     "@tanstack/eslint-plugin-query": "^5.81.2",
     "@types/better-sqlite3": "^7.6.13",
@@ -165,7 +166,8 @@
     "msgpackr-extract@3.0.4": true,
     "protobufjs@7.6.5": true,
     "ssh2@1.17.0": true,
-    "tesseract.js@7.0.0": true
+    "tesseract.js@7.0.0": true,
+    "vue-demi@0.14.10": false
   },
   "prettier": "@adonisjs/prettier-config"
 }

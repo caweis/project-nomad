@@ -147,10 +147,10 @@ function harness() {
   const controller = new SettingsController(new SystemService({}), {}, {}, {})
   const schemas = loadSource(resolve(adminRoot, 'app/validators/settings.ts'))
 
-  function context(payload) {
+  function context(payload, ip = '127.0.0.1') {
     const result = { status: 200, body: null }
     return {
-      request: { qs: () => payload, validateUsing: (schema) => schema.validate(payload) },
+      request: { ip: () => ip, qs: () => payload, validateUsing: (schema) => schema.validate(payload) },
       response: {
         status: (code) => {
           result.status = code
@@ -351,4 +351,56 @@ test('the form reports failed saves and refuses invalid URLs without changing ca
   } finally {
     h.queryClient.clear()
   }
+})
+
+// The Advanced page also exposes the persisted internet probe added upstream.
+test('internet test URL persists, reads back, clears, and rejects metadata destinations', async () => {
+  const h = harness()
+  const probeKey = 'system.internetStatusTestUrl'
+  try {
+    let result = await h.controller.updateSetting(h.context({ key: probeKey, value: ' https://probe.example/online ' }))
+    assert.equal(result.status, 200)
+    assert.equal((await h.controller.advanced(h.context())).props.advanced.internetStatusTestUrl, 'https://probe.example/online')
+    for (const value of ['http://localhost/', 'http://169.254.169.254/', 'file:///etc/passwd', 'https://user:secret@example.com']) {
+      result = await h.controller.updateSetting(h.context({ key: probeKey, value }))
+      assert.equal(result.status, 422)
+      assert.equal(await h.KVStore.getValue(probeKey), 'https://probe.example/online')
+    }
+    result = await h.controller.updateSetting(h.context({ key: probeKey, value: '  ' }))
+    assert.equal(result.status, 200)
+    assert.equal(await h.KVStore.getValue(probeKey), null)
+  } finally { h.queryClient.clear() }
+})
+
+test('internet settings UI reports failed saves and respects the environment override', async () => {
+  const h = harness()
+  try {
+    const Form = h.loadSource(resolve(adminRoot, 'inertia/components/settings/ConnectivitySettings.tsx')).default
+    const hookState = []
+    const draw = (environmentOverride = false) => descendants(h.render(Form, { savedUrl: '', environmentOverride }, hookState))
+    draw().find((node) => node.props.name === 'internetStatusTestUrl').props.onChange({ target: { value: 'https://probe.example/' } })
+    h.setApiResult(async () => undefined)
+    draw().find((node) => node.type === h.components.get('~/components/StyledButton')).props.onClick()
+    await h.flush()
+    assert.equal(h.notifications.at(-1).type, 'error')
+    assert.ok(draw().some((node) => node.props.role === 'alert'))
+    h.setApiResult(async () => ({ success: true }))
+    draw().find((node) => node.type === h.components.get('~/components/StyledButton')).props.onClick()
+    await h.flush()
+    assert.equal(h.notifications.at(-1).type, 'success')
+    const locked = draw(true)
+    assert.equal(locked.find((node) => node.props.name === 'internetStatusTestUrl').props.disabled, true)
+    assert.equal(locked.find((node) => node.type === h.components.get('~/components/StyledButton')).props.disabled, true)
+  } finally { h.queryClient.clear() }
+})
+
+test('only the outbound connectivity setting requires a local network request', async () => {
+  const h = harness()
+  const rejected = await h.controller.updateSetting(h.context({ key: 'system.internetStatusTestUrl', value: 'https://example.com' }, '8.8.8.8'))
+  assert.equal(rejected.status, 403)
+  assert.equal(h.writes.length, 0)
+  const unrelated = await h.controller.updateSetting(h.context({ key: 'ui.serviceLogsUrl', value: 'https://example.com' }, '8.8.8.8'))
+  assert.equal(unrelated.status, 200)
+  const local = await h.controller.updateSetting(h.context({ key: 'system.internetStatusTestUrl', value: '' }, '192.168.1.2'))
+  assert.equal(local.status, 200)
 })

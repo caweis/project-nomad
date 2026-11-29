@@ -1,6 +1,7 @@
 import { isTerminalDownloadFailure } from '../utils/download_failure.js'
 import { inject } from '@adonisjs/core'
 import { QueueService } from './queue_service.js'
+import { RunExtractPmtilesJob } from '#jobs/run_extract_pmtiles_job'
 import { RunDownloadJob } from '#jobs/run_download_job'
 import { DownloadModelJob } from '#jobs/download_model_job'
 import { DownloadJobWithProgress, RunDownloadJobParams } from '../../types/downloads.js'
@@ -51,7 +52,27 @@ export class DownloadService {
         failedReason: isTerminalDownloadFailure(job) ? job.failedReason : undefined,
       }))
 
-    const allDownloads = [...fileDownloads, ...modelDownloads]
+    const extracts =
+      !filetype || filetype === 'map'
+        ? await this.queueService
+            .getQueue(RunExtractPmtilesJob.queue)
+            .getJobs(['waiting', 'active', 'delayed', 'failed'])
+        : []
+    const countryDownloads = extracts
+      .filter((job) => job?.id && typeof job.data?.filename === 'string')
+      .map((job) => ({
+        jobId: job.id!,
+        url: 'Protomaps',
+        filepath: basename(job.data.filename),
+        filetype: 'map',
+        countryExtract: true,
+        progress: typeof job.progress === 'number' ? job.progress : 0,
+        status: isTerminalDownloadFailure(job) ? ('failed' as const) : ('active' as const),
+        failedReason: isTerminalDownloadFailure(job)
+          ? downloadFailureForDisplay(job.failedReason || '')
+          : undefined,
+      }))
+    const allDownloads = [...fileDownloads, ...modelDownloads, ...countryDownloads]
 
     // Filter by filetype if specified
     const filtered = allDownloads.filter((job) => !filetype || job.filetype === filetype)
@@ -66,7 +87,10 @@ export class DownloadService {
 
   async cancelJob(jobId: string): Promise<{ success: boolean; message: string }> {
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(jobId)) return { success: false, message: 'Invalid job ID' }
-    const queue = this.queueService.getQueue(RunDownloadJob.queue)
+    const country = jobId.startsWith('extract-')
+    const queue = this.queueService.getQueue(
+      country ? RunExtractPmtilesJob.queue : RunDownloadJob.queue
+    )
     const job = await queue.getJob(jobId)
     if (!job) return { success: false, message: 'File download job not found' }
     if (job.data.completionContext)
@@ -74,6 +98,7 @@ export class DownloadService {
     const state = await job.getState()
     if (state === 'failed' || state === 'completed')
       return { success: true, message: 'Download already stopped' }
+    if (country) return RunExtractPmtilesJob.cancel(jobId, job.timestamp)
     // Keep the request separate from job.data: progress/completion snapshots must not overwrite it.
     const { default: queueConfig } = await import('#config/queue')
     const client = queueConfig.connection
@@ -83,7 +108,9 @@ export class DownloadService {
 
   async removeJob(jobId: string): Promise<{ success: boolean; message: string }> {
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(jobId)) return { success: false, message: 'Invalid job ID' }
-    const queue = this.queueService.getQueue(RunDownloadJob.queue)
+    const queue = this.queueService.getQueue(
+      jobId.startsWith('extract-') ? RunExtractPmtilesJob.queue : RunDownloadJob.queue
+    )
     const job = await queue.getJob(jobId)
     if (!job) return { success: true, message: 'Job already removed' }
     const state = await job.getState()
@@ -104,6 +131,13 @@ export class DownloadService {
    * with the model name.
    */
   async retryFailedJob(jobId: string): Promise<{ success: boolean; message: string }> {
+    if (jobId.startsWith('extract-')) {
+      const job = await this.queueService.getQueue(RunExtractPmtilesJob.queue).getJob(jobId)
+      if (!job || (await job.getState()) !== 'failed')
+        return { success: false, message: 'Map extraction is not available to retry.' }
+      await RunExtractPmtilesJob.retry(job)
+      return { success: true, message: 'Map extraction queued again.' }
+    }
     for (const queueName of [RunDownloadJob.queue, DownloadModelJob.queue]) {
       const queue = this.queueService.getQueue(queueName)
       const job = await queue.getJob(jobId)

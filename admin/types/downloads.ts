@@ -71,6 +71,7 @@ export type DownloadJobWithProgress = {
   filetype: string
   status?: 'active' | 'failed'
   failedReason?: string
+  countryExtract?: boolean
 }
 
 // Wikipedia selector types

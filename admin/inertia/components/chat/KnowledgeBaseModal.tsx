@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import axios from 'axios'
 import { useMemo, useRef, useState } from 'react'
 import FileUploader from '~/components/file-uploader'
 import StyledButton from '~/components/StyledButton'
@@ -7,11 +8,12 @@ import StyledTable from '~/components/StyledTable'
 import Switch from '~/components/inputs/Switch'
 import { useNotifications } from '~/context/NotificationContext'
 import api from '~/lib/api'
-import { IconX } from '@tabler/icons-react'
+import { IconChevronDown, IconChevronRight, IconX } from '@tabler/icons-react'
 import { useModals } from '~/context/ModalContext'
 import StyledModal from '../StyledModal'
 import ActiveEmbedJobs from '~/components/ActiveEmbedJobs'
-import type { StoredFileInfo } from '../../../types/rag'
+import type { KbRecoveryMode } from '../../../types/rag'
+import { kbFileGroups, type KbFileRow } from '~/lib/kb_file_groups'
 import type { KbIngestStateValue } from '../../../types/kb_ingest_state'
 import CollectionsManager from './CollectionsManager'
 import CollectionCombobox from './CollectionCombobox'
@@ -57,7 +59,10 @@ export default function KnowledgeBaseModal({ aiAssistantName = "AI Assistant", o
   const { addNotification } = useNotifications()
   const [files, setFiles] = useState<File[]>([])
   const [uploadCollection, setUploadCollection] = useState<string>('')
-  const [collectionFilter, setCollectionFilter] = useState<string>('All')
+  const [collectionFilter, setCollectionFilter] = useState<string | null>(null)
+  const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  const [recoveryMode, setRecoveryMode] = useState<KbRecoveryMode | null>(null)
+  const [confirmation, setConfirmation] = useState('')
   const [manageCollectionsOpen, setManageCollectionsOpen] = useState(false)
   const [confirmDeleteSource, setConfirmDeleteSource] = useState<string | null>(null)
   const fileUploaderRef = useRef<React.ComponentRef<typeof FileUploader>>(null)
@@ -75,6 +80,37 @@ export default function KnowledgeBaseModal({ aiAssistantName = "AI Assistant", o
     queryFn: () => api.getKnowledgeCollections(),
     select: (data) => data?.collections ?? [],
   })
+
+  const fileRows = useMemo(
+    () => kbFileGroups(storedFiles, collectionFilter, expanded),
+    [storedFiles, collectionFilter, expanded]
+  )
+
+  const recovery = useMutation({
+    mutationFn: ({ mode, typed }: { mode: KbRecoveryMode; typed: string }) => api.recoverRAG(mode, typed),
+    onSuccess: result => {
+      addNotification({ type: 'success', message: result.message })
+      setRecoveryMode(null)
+    },
+    onError: (error: unknown) => {
+      const response = axios.isAxiosError(error) ? error.response?.data : undefined
+      addNotification({ type: 'error', message: response?.message ?? response?.error ?? 'Could not confirm indexing recovery. Check the processing queue.' })
+      setRecoveryMode(null)
+    },
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: ['storedFiles'] })
+      queryClient.invalidateQueries({ queryKey: ['embed-jobs'] })
+    },
+  })
+
+  function openRecovery(mode: KbRecoveryMode) {
+    setConfirmation('')
+    setRecoveryMode(mode)
+  }
+
+  function closeRecovery() {
+    if (!recovery.isPending) setRecoveryMode(null)
+  }
 
   const comboboxOptions = useMemo(() => {
     return Array.from(new Set([...KB_COLLECTIONS, ...knownCollections])).sort()
@@ -109,8 +145,7 @@ export default function KnowledgeBaseModal({ aiAssistantName = "AI Assistant", o
     },
   })
 
-  // Every file in the collection the Show filter is on (upstream's per-collection
-  // switch, fitted to this panel's filter instead of its grouped rows).
+  // The named collection filter and its group row share the same bulk switch.
   const setCollectionActiveMutation = useMutation({
     mutationFn: async ({ collection, active }: { collection: string; active: boolean }) => {
       const result = await api.setKnowledgeCollectionActive(collection, active)
@@ -347,11 +382,11 @@ export default function KnowledgeBaseModal({ aiAssistantName = "AI Assistant", o
                 <label className="flex items-center gap-2 text-sm text-text-secondary">
                   Show:
                   <select
-                    value={collectionFilter}
-                    onChange={(e) => setCollectionFilter(e.target.value)}
+                    value={collectionFilter ?? ''}
+                    onChange={(e) => setCollectionFilter(e.target.value || null)}
                     className="rounded border border-border-subtle bg-surface-primary px-3 py-2 text-text-primary"
                   >
-                    <option value="All">All</option>
+                    <option value="">All</option>
                     {knownCollections.map((c) => (
                       <option key={c} value={c}>{c}</option>
                     ))}
@@ -397,6 +432,12 @@ export default function KnowledgeBaseModal({ aiAssistantName = "AI Assistant", o
                 >
                   Sync Storage
                 </StyledButton>
+                <StyledButton variant="outline" size="md" disabled={recovery.isPending} onClick={() => openRecovery('reembed')}>
+                  Re-embed all
+                </StyledButton>
+                <StyledButton variant="outline" size="md" disabled={recovery.isPending} onClick={() => openRecovery('reset')}>
+                  Reset &amp; rebuild
+                </StyledButton>
               </div>
             </div>
             <p className="mb-3 text-sm text-text-muted">
@@ -406,7 +447,7 @@ export default function KnowledgeBaseModal({ aiAssistantName = "AI Assistant", o
             {/* Switch a whole collection at once when the filter shows one. Named
                 collections only: upstream's Uncategorized version reaches every
                 ZIM and NOMAD's own help pages on the server. */}
-            {collectionFilter !== 'All' && (
+            {collectionFilter !== null && (
               <div className="mb-3 flex flex-wrap items-center gap-2 text-sm text-text-secondary">
                 <span>Every file in “{collectionFilter}”:</span>
                 <StyledButton
@@ -431,28 +472,62 @@ export default function KnowledgeBaseModal({ aiAssistantName = "AI Assistant", o
                 </StyledButton>
               </div>
             )}
-            <StyledTable<StoredFileInfo>
+            <StyledTable<KbFileRow>
               className="font-semibold"
               rowLines={true}
               columns={[
                 {
-                  accessor: 'source',
+                  accessor: 'id',
                   title: 'File Name',
-                  render(record) {
+                  render(row) {
+                    if (row.kind === 'group') {
+                      const open = expanded.has(row.id)
+                      const Icon = open ? IconChevronDown : IconChevronRight
+                      return (
+                        <button type="button" aria-expanded={open}
+                          className="inline-flex items-center gap-2 rounded py-1 text-left font-semibold text-text-primary hover:text-desert-green focus-visible:outline"
+                          onClick={() => setExpanded(previous => {
+                            const next = new Set(previous)
+                            if (next.has(row.id)) next.delete(row.id)
+                            else next.add(row.id)
+                            return next
+                          })}>
+                          <Icon aria-hidden="true" size={16} />{row.label}
+                          <span className="text-xs font-normal text-text-muted">({row.count})</span>
+                        </button>
+                      )
+                    }
+                    const record = row.file
                     return <span className="text-text-primary">{sourceToDisplayName(record.source)}</span>
                   },
                 },
                 {
-                  accessor: 'state',
+                  accessor: 'kind',
                   title: 'Status',
-                  render(record) {
+                  render(row) {
+                    if (row.kind === 'group') return null
+                    const record = row.file
                     return <StatePill state={record.state} chunks={record.chunksEmbedded} />
                   },
                 },
                 {
-                  accessor: 'active',
+                  accessor: 'kind',
                   title: 'In answers',
-                  render(record) {
+                  render(row) {
+                    if (row.kind === 'group') {
+                      const collection = row.collection
+                      if (collection === null) return null
+                      return (
+                        <button type="button"
+                          aria-label={`${row.activeCount} of ${row.count} files in ${collection} are in answers. ${row.activeCount === row.count ? 'Turn all off' : 'Turn all on'}`}
+                          className="rounded px-2 py-1 text-sm text-text-secondary underline hover:text-desert-green focus-visible:outline"
+                          disabled={setCollectionActiveMutation.isPending || setActiveMutation.isPending}
+                          onClick={() => setCollectionActiveMutation.mutate({ collection, active: row.activeCount !== row.count })}>
+                          {row.activeCount} of {row.count} on
+                        </button>
+                      )
+                    }
+                    const record = row.file
                     const isSaving =
                       setActiveMutation.isPending &&
                       setActiveMutation.variables?.source === record.source
@@ -469,9 +544,11 @@ export default function KnowledgeBaseModal({ aiAssistantName = "AI Assistant", o
                   },
                 },
                 {
-                  accessor: 'collection',
+                  accessor: 'kind',
                   title: 'Collection',
-                  render(record) {
+                  render(row) {
+                    if (row.kind === 'group') return null
+                    const record = row.file
                     const isSaving =
                       updateCollectionMutation.isPending &&
                       updateCollectionMutation.variables?.source === record.source
@@ -487,9 +564,11 @@ export default function KnowledgeBaseModal({ aiAssistantName = "AI Assistant", o
                   },
                 },
                 {
-                  accessor: 'source',
+                  accessor: 'id',
                   title: '',
-                  render(record) {
+                  render(row) {
+                    if (row.kind === 'group') return null
+                    const record = row.file
                     const isConfirming = confirmDeleteSource === record.source
                     const isDeleting = deleteMutation.isPending && confirmDeleteSource === record.source
                     if (isConfirming) {
@@ -545,11 +624,7 @@ export default function KnowledgeBaseModal({ aiAssistantName = "AI Assistant", o
                   },
                 },
               ]}
-              data={
-                collectionFilter === 'All'
-                  ? storedFiles
-                  : storedFiles.filter((f) => f.collection === collectionFilter)
-              }
+              data={fileRows}
               loading={isLoadingFiles}
             />
           </div>
@@ -557,6 +632,32 @@ export default function KnowledgeBaseModal({ aiAssistantName = "AI Assistant", o
       </div>
       {manageCollectionsOpen && (
         <CollectionsManager onClose={() => setManageCollectionsOpen(false)} />
+      )}
+      {recoveryMode && (
+        <StyledModal
+          open title={recoveryMode === 'reset' ? 'Reset and rebuild the search index?' : 'Re-embed all eligible files?'}
+          cancelText="Cancel" onCancel={closeRecovery} onClose={closeRecovery}
+          confirmText={recoveryMode === 'reset' ? 'Reset and rebuild' : 'Re-embed all'}
+          confirmVariant={recoveryMode === 'reset' ? 'danger' : 'primary'}
+          confirmLoading={recovery.isPending}
+          confirmDisabled={recovery.isPending || (recoveryMode === 'reset' && confirmation !== 'RESET')}
+          onConfirm={() => recovery.mutate({ mode: recoveryMode, typed: confirmation })}
+        >
+          <div className="space-y-4 text-left text-sm text-text-secondary">
+            <p>{recoveryMode === 'reset'
+              ? 'This clears the search index, including passages from missing files. Answers may have fewer sources until indexing finishes.'
+              : 'This rebuilds each eligible file’s searchable passages. Older passages stay available until that file finishes.'}</p>
+            <p>Original files, collection assignments and search switches are preserved. Browse-only files and files awaiting your Manual indexing decision stay out of the rebuild.</p>
+            {recoveryMode === 'reset' && (
+              <label className="block font-semibold text-text-primary">
+                Type RESET to confirm
+                <input value={confirmation} onChange={event => setConfirmation(event.target.value)}
+                  autoComplete="off" spellCheck={false} disabled={recovery.isPending}
+                  className="mt-2 block w-full rounded border border-border-default bg-surface-primary px-3 py-2" />
+              </label>
+            )}
+          </div>
+        </StyledModal>
       )}
     </div>
   )

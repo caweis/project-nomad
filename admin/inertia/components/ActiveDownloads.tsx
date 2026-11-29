@@ -4,6 +4,7 @@ import { extractFileName } from '~/lib/util'
 import StyledSectionHeader from './StyledSectionHeader'
 import { IconAlertTriangle, IconReload } from '@tabler/icons-react'
 import api from '~/lib/api'
+import { useNotifications } from '~/context/NotificationContext'
 
 interface ActiveDownloadProps {
   filetype?: useDownloadsProps['filetype']
@@ -12,6 +13,20 @@ interface ActiveDownloadProps {
 
 const ActiveDownloads = ({ filetype, withHeader = false }: ActiveDownloadProps) => {
   const { data: downloads, invalidate } = useDownloads({ filetype })
+
+  const { addNotification } = useNotifications()
+  async function updateExtract(jobId: string, action: 'cancel' | 'remove') {
+    try {
+      if (action === 'cancel') await api.cancelCountryExtract(jobId)
+      else await api.removeCountryExtract(jobId)
+      invalidate()
+    } catch {
+      addNotification({
+        type: 'error',
+        message: 'Could not update this map download. Refresh its status and try again.',
+      })
+    }
+  }
 
   // Retry a failed download, then refresh the list (#1059).
   const handleRetry = async (jobId: string) => {
@@ -44,6 +59,15 @@ const ActiveDownloads = ({ filetype, withHeader = false }: ActiveDownloadProps) 
                       Download failed{download.failedReason ? `: ${download.failedReason}` : ''}
                     </p>
                   </div>
+                  {download.countryExtract && (
+                    <button
+                      type="button"
+                      className="text-sm underline"
+                      onClick={() => updateExtract(download.jobId, 'remove')}
+                    >
+                      Dismiss
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => handleRetry(download.jobId)}
@@ -54,17 +78,28 @@ const ActiveDownloads = ({ filetype, withHeader = false }: ActiveDownloadProps) 
                   </button>
                 </div>
               ) : (
-                <HorizontalBarChart
-                  items={[
-                    {
-                      label: extractFileName(download.filepath) || download.url,
-                      value: download.progress,
-                      total: '100%',
-                      used: `${download.progress}%`,
-                      type: download.filetype,
-                    },
-                  ]}
-                />
+                <div>
+                  <HorizontalBarChart
+                    items={[
+                      {
+                        label: extractFileName(download.filepath) || download.url,
+                        value: download.progress,
+                        total: '100%',
+                        used: `${download.progress}%`,
+                        type: download.filetype,
+                      },
+                    ]}
+                  />
+                  {download.countryExtract && (
+                    <button
+                      type="button"
+                      className="mt-2 text-sm underline"
+                      onClick={() => updateExtract(download.jobId, 'cancel')}
+                    >
+                      Cancel download
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           ))

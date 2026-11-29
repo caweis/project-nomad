@@ -2,6 +2,8 @@ import { BaseCommand, flags } from '@adonisjs/core/ace'
 import type { CommandOptions } from '@adonisjs/core/types/ace'
 import { readFile, writeFile } from 'node:fs/promises'
 import { RagService } from '#services/rag_service'
+import { RelevanceJudgeService } from '#services/relevance_judge_service'
+import { resolveMinFinalScore } from '../../app/utils/rag_relevance_setting.js'
 import { GoldenSetError, parseGoldens } from '../../app/utils/eval/golden_set.js'
 import {
   DEFAULT_K_VALUES,
@@ -30,8 +32,8 @@ import {
  * compares against an earlier one and shows the deltas.
  *
  * Ported from upstream #1233, scoped down deliberately. Upstream ships a whole
- * harness: a frozen markdown corpus it ingests itself, generation scoring
- * against an LLM judge, and compare/matrix tooling. That rests on an ingest
+ * harness: a frozen markdown corpus it ingests itself, deterministic answer scoring
+ * and compare/matrix tooling. That rests on an ingest
  * pipeline and a RagPipelineService this fork does not have. What survives here
  * is the part that answers the question actually worth asking — "did retrieval
  * get worse?" — against a knowledge base collection the operator already
@@ -77,6 +79,16 @@ export default class EvalRetrieval extends BaseCommand {
   @flags.number({ description: 'Minimum similarity score (default 0.3, matching chat)' })
   declare threshold: number
 
+  @flags.number({
+    description: 'Post-rerank relevance floor (default: current chat setting); 0 disables it',
+  })
+  declare minFinalScore: number
+
+  @flags.string({
+    description: 'Optional relevance judge model; omitted means retrieval-only evaluation',
+  })
+  declare judgeModel: string
+
   @flags.string({ description: 'Write the JSON report to this path' })
   declare out: string
 
@@ -88,6 +100,24 @@ export default class EvalRetrieval extends BaseCommand {
     // 0.3 is what OllamaController.chat passes. Diverging here would measure
     // something the users never experience.
     const threshold = this.threshold ?? 0.3
+
+    const minFinalScore = this.minFinalScore ?? (await resolveMinFinalScore())
+    const judgeModel = this.judgeModel?.trim() || null
+    if (
+      !Number.isInteger(topK) ||
+      topK < 1 ||
+      topK > 100 ||
+      !Number.isFinite(threshold) ||
+      threshold < 0 ||
+      threshold > 1 ||
+      !Number.isFinite(minFinalScore) ||
+      minFinalScore < 0 ||
+      minFinalScore > 1
+    ) {
+      this.logger.error('Use top-k from 1 to 100 and finite score thresholds from 0 to 1.')
+      this.exitCode = 1
+      return
+    }
 
     let goldens
     try {
@@ -116,11 +146,14 @@ export default class EvalRetrieval extends BaseCommand {
       embeddingModel: RagService.EMBEDDING_MODEL,
       topK,
       scoreThreshold: threshold,
+      minFinalScore,
+      judgeModel,
     }
 
     this.logger.info(`Scoring ${goldens.length} question(s) — ${describeStamp(stamp)}`)
 
     const ragService = await this.app.container.make(RagService)
+    const judge = judgeModel ? await this.app.container.make(RelevanceJudgeService) : null
     const cases: RetrievalCase[] = []
     let unresolvedTotal = 0
     let retrievalFailures = 0
@@ -132,8 +165,14 @@ export default class EvalRetrieval extends BaseCommand {
           golden.query,
           topK,
           threshold,
-          this.collection || undefined
+          this.collection || undefined,
+          minFinalScore
         )
+        if (judge && judgeModel && retrieved.length > 0) {
+          const result = await judge.judge(golden.query, retrieved, judgeModel)
+          if (!result.judged) throw new Error('Relevance judge did not return a usable result')
+          retrieved = result.kept
+        }
       } catch (error) {
         // One bad question must not void the whole run, but it must not be
         // scored as a legitimate zero either — that would read as a retrieval
@@ -186,7 +225,9 @@ export default class EvalRetrieval extends BaseCommand {
       )
     }
     if (retrievalFailures > 0) {
-      this.logger.warning(`${retrievalFailures} question(s) were excluded because retrieval failed.`)
+      this.logger.warning(
+        `${retrievalFailures} question(s) were excluded because retrieval failed.`
+      )
     }
 
     const report = {
@@ -210,7 +251,8 @@ export default class EvalRetrieval extends BaseCommand {
   }
 
   private _printAggregate(agg: RetrievalAggregate, indent = '  ') {
-    const fmt = (v: number | null | undefined) => (v === null || v === undefined ? '—' : v.toFixed(3))
+    const fmt = (v: number | null | undefined) =>
+      v === null || v === undefined ? '—' : v.toFixed(3)
     for (const k of DEFAULT_K_VALUES) {
       this.logger.info(
         `${indent}@${k}  recall ${fmt(agg.recall?.[k])}  precision ${fmt(agg.precision?.[k])}  ` +
@@ -244,7 +286,9 @@ export default class EvalRetrieval extends BaseCommand {
       // Refusing is the point. A delta across different parameters cannot tell
       // "the change I made" apart from "I searched differently".
       this.logger.error('These reports are not comparable, so no delta is shown.')
-      this.logger.error(`  baseline: ${baseline.stamp ? describeStamp(baseline.stamp) : 'no stamp'}`)
+      this.logger.error(
+        `  baseline: ${baseline.stamp ? describeStamp(baseline.stamp) : 'no stamp'}`
+      )
       this.logger.error(`  this run: ${describeStamp(report.stamp)}`)
       this.exitCode = 1
       return

@@ -1,3 +1,5 @@
+import { MapEstimateCancelled, MapEstimateTimeout } from '#services/country_extract_service'
+import { InvalidCountrySelection } from '#services/countries_service'
 import { MapService } from '#services/map_service'
 import MapMarker from '#models/map_marker'
 import { createMapMarkerValidator, updateMapMarkerValidator } from '#validators/map_marker'
@@ -5,6 +7,8 @@ import {
   assertNotPrivateUrl,
   downloadCollectionValidator,
   filenameParamValidator,
+  mapExtractPreflightValidator,
+  mapExtractValidator,
   remoteDownloadValidator,
   remoteDownloadValidatorOptional,
 } from '#validators/common'
@@ -88,6 +92,48 @@ export default class MapsController {
     return await this.mapService.listCuratedCollections()
   }
 
+  async listCountries() {
+    return { countries: await this.mapService.listCountries() }
+  }
+
+  async listCountryGroups() {
+    return { groups: await this.mapService.listCountryGroups() }
+  }
+
+  async extractPreflight({ request, response }: HttpContext) {
+    const controller = new AbortController()
+    const res = response.response
+    const closed = () => {
+      if (!res.writableFinished) controller.abort()
+    }
+    res.once('close', closed)
+    if (res.destroyed) closed()
+    try {
+      const data = await request.validateUsing(mapExtractPreflightValidator)
+      return await this.mapService.extractPreflight(data, controller.signal)
+    } catch (error) {
+      if (controller.signal.aborted || error instanceof MapEstimateCancelled) return
+      if (error instanceof InvalidCountrySelection)
+        return response.unprocessableEntity({ message: error.message })
+      if (error instanceof MapEstimateTimeout)
+        return response.status(504).send({ message: error.message })
+      throw error
+    } finally {
+      res.off('close', closed)
+    }
+  }
+
+  async extractRegion({ request, response }: HttpContext) {
+    const data = await request.validateUsing(mapExtractValidator)
+    try {
+      return await this.mapService.extractRegion(data)
+    } catch (error) {
+      if (error instanceof InvalidCountrySelection)
+        return response.unprocessableEntity({ message: error.message })
+      throw error
+    }
+  }
+
   async listRegions({}: HttpContext) {
     return await this.mapService.listRegions()
   }
@@ -112,6 +158,10 @@ export default class MapsController {
     try {
       await this.mapService.delete(payload.params.filename)
     } catch (error) {
+      if (error.code === 'ELOCKED')
+        return response.status(409).send({
+          message: 'This map is being updated. Try deleting it after the download finishes.',
+        })
       if (error.message === 'not_found') {
         return response.status(404).send({
           message: `Map file with key ${payload.params.filename} not found`,

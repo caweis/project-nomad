@@ -20,7 +20,15 @@ import BenchmarkResult from '#models/benchmark_result'
 import { BenchmarkType, RunBenchmarkResponse, SubmitBenchmarkResponse, UpdateBuilderTagResponse } from '../../types/benchmark'
 import { DrugIngestStatus } from '../../types/drug_reference'
 import type { ChatSource } from '../../types/chat'
-import type { CreateMapMarkerPayload, MapMarkerResponse, UpdateMapMarkerPayload } from '../../types/maps'
+import type {
+  Country,
+  CountryGroup,
+  MapExtractPreflight,
+  MapExtractRequest,
+  CreateMapMarkerPayload,
+  MapMarkerResponse,
+  UpdateMapMarkerPayload,
+} from '../../types/maps'
 
 type OllamaChatRequestWithImages = OllamaChatRequest & { images?: File[] }
 
@@ -599,6 +607,59 @@ class API {
     })()
   }
 
+  async listCountries() {
+    const response = await this.client.get<{ countries: Country[] }>('/maps/countries')
+    return response.data.countries
+  }
+
+  async listCountryGroups() {
+    const response = await this.client.get<{ groups: CountryGroup[] }>('/maps/country-groups')
+    return response.data.groups
+  }
+
+  async extractMapPreflight(selection: MapExtractRequest, signal: AbortSignal) {
+    try {
+      const response = await this.client.post<MapExtractPreflight>(
+        '/maps/extract-preflight',
+        selection,
+        { signal }
+      )
+      return response.data
+    } catch (error) {
+      if (axios.isAxiosError(error) && error.response?.data?.message)
+        throw new Error(error.response.data.message)
+      throw error
+    }
+  }
+
+  async extractMapRegion(
+    selection: MapExtractRequest & { estimatedBytes: number; estimatedBuildKey: string }
+  ) {
+    try {
+      const response = await this.client.post<{ filename: string; jobId: string }>(
+        '/maps/extract',
+        selection
+      )
+      return response.data
+    } catch (error) {
+      if (axios.isAxiosError(error) && error.response?.data?.message)
+        throw new Error(error.response.data.message)
+      throw error
+    }
+  }
+
+  async deleteMapRegion(filename: string) {
+    await this.client.delete(`/maps/${encodeURIComponent(filename)}`)
+  }
+
+  async cancelCountryExtract(jobId: string) {
+    await this.client.post(`/downloads/jobs/${encodeURIComponent(jobId)}/cancel`)
+  }
+
+  async removeCountryExtract(jobId: string) {
+    await this.client.delete(`/downloads/jobs/${encodeURIComponent(jobId)}`)
+  }
+
   async listCuratedMapCollections() {
     return catchInternal(async () => {
       const response = await this.client.get<CollectionWithStatus[]>(
@@ -752,6 +813,15 @@ class API {
       )
       return response.data
     })()
+  }
+
+  async recoverRAG(mode: 'reembed' | 'reset', confirmation: string) {
+    const reset = mode === 'reset'
+    const response = await this.client.post<{ message: string; filesQueued: number }>(
+      reset ? '/rag/reset-and-rebuild' : '/rag/re-embed-all',
+      reset ? { confirmation } : { confirmed: true }
+    )
+    return response.data
   }
 
   async syncRAGStorage() {
@@ -1092,17 +1162,17 @@ class API {
     })()
   }
 
-  async getServiceLogs(service_name: string, tail = 200) {
+  async getServiceLogs(service_name: string, tail = 200, signal?: AbortSignal) {
     return catchInternal(async () => {
       const response = await this.client.get<{ success: boolean; logs: string }>(
         `/system/services/${service_name}/logs`,
-        { params: { tail } }
+        { params: { tail }, signal }
       )
       return response.data
     })()
   }
 
-  async getServiceStats(service_name: string) {
+  async getServiceStats(service_name: string, signal?: AbortSignal) {
     return catchInternal(async () => {
       const response = await this.client.get<{
         success: boolean
@@ -1113,7 +1183,7 @@ class API {
           memLimitBytes: number
           memPercent: number
         } | null
-      }>(`/system/services/${service_name}/stats`)
+      }>(`/system/services/${service_name}/stats`, { signal })
       return response.data
     })()
   }

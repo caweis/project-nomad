@@ -34,7 +34,7 @@ export class InsufficientDiskSpaceError extends Error {
 
 const DOWNLOAD_HEADERS = { 'User-Agent': 'ProjectNOMAD/1.0 (+https://projectnomad.us)' }
 
-async function requireFreeSpace(dirname: string, remaining: number): Promise<void> {
+export async function requireFreeSpace(dirname: string, remaining: number): Promise<void> {
   let stats
   try {
     stats = await fs.statfs(dirname)
@@ -68,23 +68,27 @@ function rethrowAuth(error: any): never {
   throw error
 }
 
-/** Stage and validate a download before publishing it over any installed file. */
-export async function doResumableDownload(params: DoResumableDownloadParams): Promise<string> {
-  const directory = path.dirname(params.filepath)
+// Resolve aliases before taking the same lock for an HTTP transfer or a map extract.
+export async function acquireDownloadLock(filepath: string, compromised: AbortController) {
+  const directory = path.dirname(filepath)
   await ensureDirectoryExists(directory)
-  // Resolve directory aliases even before the destination exists.
-  const destination = path.join(await fs.realpath(directory), path.basename(params.filepath))
-  const compromised = new AbortController()
-  const signal = params.signal
-    ? AbortSignal.any([params.signal, compromised.signal])
-    : compromised.signal
-  // One owner through publication and completion, including separate worker processes.
+  const destination = path.join(await fs.realpath(directory), path.basename(filepath))
   const release = await lock(destination, {
     realpath: false,
     stale: 30000,
     update: 10000,
     onCompromised: (error) => compromised.abort(error),
   })
+  return { destination, release }
+}
+
+/** Stage and validate a download before publishing it over any installed file. */
+export async function doResumableDownload(params: DoResumableDownloadParams): Promise<string> {
+  const compromised = new AbortController()
+  const signal = params.signal
+    ? AbortSignal.any([params.signal, compromised.signal])
+    : compromised.signal
+  const { destination, release } = await acquireDownloadLock(params.filepath, compromised)
   let failed = false
   try {
     return await downloadWhileLocked({ ...params, signal })

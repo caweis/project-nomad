@@ -7,8 +7,7 @@ import { checkCustomUrl, CUSTOM_URL_MESSAGES } from '../../util/custom_url.js'
  * rules with app launch links and link tiles. The standalone test resolves local
  * .js imports to their TypeScript source; the Vine schemas re-export this helper.
  *
- * Ported from upstream v1.33.0, minus the `system.internetStatusTestUrl` case
- * (not a key in our fork). Returns an error message when invalid, else null.
+ * Returns an error message when invalid, else null.
  */
 
 const HHMM_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/
@@ -24,6 +23,27 @@ export const CONTEXT_LADDER = [4096, 8192, 16384, 32768, 65536, 131072] as const
 
 export function validateSettingValue(key: KVStoreKey, value: unknown): string | null {
   switch (key) {
+    case 'system.internetStatusTestUrl': {
+      if (value === undefined || value === null || value === '') return null
+      if (typeof value !== 'string' || value.length > 2048) {
+        return 'Enter a test URL of at most 2048 characters.'
+      }
+      if (!value.trim()) return null
+      try {
+        const url = new URL(value.trim())
+        if (
+          !['http:', 'https:'].includes(url.protocol) ||
+          url.username ||
+          url.password ||
+          url.hash
+        ) {
+          return 'Use an HTTP or HTTPS URL without credentials or a fragment.'
+        }
+      } catch {
+        return 'Enter a valid HTTP or HTTPS test URL.'
+      }
+      return null
+    }
     case 'autoUpdate.windowStart':
     case 'autoUpdate.windowEnd':
     case 'contentAutoUpdate.windowStart':

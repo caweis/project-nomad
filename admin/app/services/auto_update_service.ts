@@ -8,6 +8,7 @@ import { SystemService } from './system_service.js'
 import { isWithinWindow } from '../utils/update_window.js'
 import { isCooloffElapsed } from '../utils/auto_update_cooloff.js'
 import { decideBackoff, MAX_CONSECUTIVE_FAILURES } from '../utils/auto_update_backoff.js'
+import type { UpdatePreview } from '../utils/update_preview.js'
 import { isNewerVersion, parseMajorVersion } from '../utils/version.js'
 
 const DEFAULT_WINDOW_START = '02:00'
@@ -35,6 +36,11 @@ export interface AutoUpdateRunResult {
   detail?: string
 }
 
+type CoreUpdateDecision = {
+  status: Exclude<AutoUpdateRunResult['status'], 'dispatched'> | 'eligible'
+  detail?: string
+}
+
 /**
  * Opt-in core (admin image) self-update for the macOS fork. Hourly; only acts
  * when autoUpdate.enabled AND now is inside the window. Reuses the existing
@@ -49,21 +55,43 @@ export interface AutoUpdateRunResult {
  * the pull happens host-side, not in this container's filesystem.
  */
 export class AutoUpdateService {
+  async dryRun(now: DateTime = DateTime.now()): Promise<UpdatePreview> {
+    const decision = await this.evaluate(now, false)
+    return { ...decision, items: [] }
+  }
+
   async run(now: DateTime = DateTime.now()): Promise<AutoUpdateRunResult> {
+    const decision = await this.evaluate(now, true)
+    if (decision.status !== 'eligible') {
+      return this.finish({ status: decision.status, applied: false }, now)
+    }
+    // Apply via the host bridge.
+    try {
+      await this.dispatchHostUpgrade(now)
+      await this.recordSuccess()
+      logger.info(`[AutoUpdate] dispatched host upgrade ${decision.detail}`)
+      return this.finish({ status: 'dispatched', applied: true, detail: decision.detail }, now)
+    } catch (error: any) {
+      await this.recordFailure(error?.message ?? 'failed to dispatch host upgrade')
+      return this.finish({ status: 'skip-offline', applied: false, detail: error?.message }, now)
+    }
+  }
+
+  private async evaluate(now: DateTime, persist: boolean): Promise<CoreUpdateDecision> {
     const enabled = await KVStore.getValue('autoUpdate.enabled')
-    if (enabled !== true) return this.finish({ status: 'disabled', applied: false }, now)
+    if (enabled !== true) return { status: 'disabled' }
 
     const windowStart = (await KVStore.getValue('autoUpdate.windowStart')) || DEFAULT_WINDOW_START
     const windowEnd = (await KVStore.getValue('autoUpdate.windowEnd')) || DEFAULT_WINDOW_END
     if (!isWithinWindow(windowStart, windowEnd, now)) {
-      return this.finish({ status: 'outside-window', applied: false }, now)
+      return { status: 'outside-window' }
     }
 
     // Backoff gate.
     const failures = this.numKV(await KVStore.getValue('autoUpdate.consecutiveFailures'), 0)
     const disabledReason = await KVStore.getValue('autoUpdate.autoDisabledReason')
     if (disabledReason || failures >= MAX_CONSECUTIVE_FAILURES) {
-      return this.finish({ status: 'backoff-disabled', applied: false }, now)
+      return { status: 'backoff-disabled' }
     }
 
     // Version check — offline / failure = SKIP (not a failure).
@@ -71,45 +99,44 @@ export class AutoUpdateService {
     const system = new SystemService(docker)
     let check: Awaited<ReturnType<SystemService['checkLatestVersion']>>
     try {
-      check = await system.checkLatestVersion(true)
+      check = await system.checkLatestVersion(true, { persist })
     } catch {
-      return this.finish({ status: 'skip-offline', applied: false }, now)
+      return { status: 'skip-offline' }
     }
-    if (!check.success) return this.finish({ status: 'skip-offline', applied: false }, now)
+    if (!check.success) return { status: 'skip-offline' }
     if (!check.updateAvailable) {
-      await this.clearFirstSeen()
-      return this.finish({ status: 'up-to-date', applied: false }, now)
+      if (persist) await this.clearFirstSeen()
+      return { status: 'up-to-date' }
     }
 
     const latest = check.latestVersion
     const current = check.currentVersion
     if (!isNewerVersion(latest, current) || parseMajorVersion(latest) !== parseMajorVersion(current)) {
-      return this.finish({ status: 'not-eligible-version', applied: false }, now)
+      return { status: 'not-eligible-version', detail: `${current} → ${latest}` }
     }
 
     // Cool-off anchored on first sight of this exact version.
     const firstSeenVersion = await KVStore.getValue('autoUpdate.firstSeenVersion')
     let firstSeenAt = await KVStore.getValue('autoUpdate.firstSeenAt')
-    if (firstSeenVersion !== latest || !firstSeenAt) {
+    const newlySeen = firstSeenVersion !== latest || !firstSeenAt
+    if (newlySeen) {
       firstSeenAt = now.toISO() ?? ''
-      await KVStore.setValue('autoUpdate.firstSeenVersion', latest)
-      await KVStore.setValue('autoUpdate.firstSeenAt', firstSeenAt)
+      if (persist) {
+        await KVStore.setValue('autoUpdate.firstSeenVersion', latest)
+        await KVStore.setValue('autoUpdate.firstSeenAt', firstSeenAt)
+      }
     }
     const cooloffHours = this.numKV(await KVStore.getValue('autoUpdate.cooloffHours'), DEFAULT_COOLOFF_HOURS)
     if (!isCooloffElapsed(firstSeenAt, cooloffHours, now)) {
-      return this.finish({ status: 'cool-off', applied: false }, now)
+      return {
+        status: 'cool-off',
+        detail: newlySeen
+          ? `A scheduled check would start the ${cooloffHours}-hour wait for ${latest}.`
+          : `${latest} was first seen at ${firstSeenAt}. The wait is ${cooloffHours} hours.`,
+      }
     }
 
-    // Apply via the host bridge.
-    try {
-      await this.dispatchHostUpgrade(now)
-      await this.recordSuccess()
-      logger.info(`[AutoUpdate] dispatched host upgrade ${current} → ${latest}`)
-      return this.finish({ status: 'dispatched', applied: true, detail: `${current} → ${latest}` }, now)
-    } catch (error: any) {
-      await this.recordFailure(error?.message ?? 'failed to dispatch host upgrade')
-      return this.finish({ status: 'skip-offline', applied: false, detail: error?.message }, now)
-    }
+    return { status: 'eligible', detail: `${current} → ${latest}` }
   }
 
   private async dispatchHostUpgrade(now: DateTime): Promise<void> {

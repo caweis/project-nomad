@@ -5,11 +5,16 @@ import logger from '@adonisjs/core/services/logger'
 import { TokenChunker } from '@chonkiejs/core'
 import sharp from 'sharp'
 import { deleteFileIfExists, determineFileType, getFile, getFileStatsIfExists, listDirectoryContentsRecursive, ZIM_STORAGE_PATH } from '../utils/fs.js'
-import { computeHeadingBoost, toRetrievedChunk } from '../utils/rag_context.js'
+import { computeHeadingBoost, sanitizeVectorText, toRetrievedChunk } from '../utils/rag_context.js'
 import { stableVectorPointId, STABLE_VECTOR_ID_SCHEME } from '../../util/embed_jobs.js'
 import { applyRelevanceFloor } from '../utils/rag_relevance.js'
 import { decideScanAction, type IngestPolicy } from '../utils/kb_ingest_decision.js'
 import { decideOrphans } from '../utils/kb_orphan_decision.js'
+import {
+  discoverRecoveryFiles,
+  KbRecoveryStorageError,
+  shouldRecoverFile,
+} from '../utils/kb_recovery_files.js'
 import {
   collectionActiveMessage,
   effectiveActive,
@@ -17,6 +22,11 @@ import {
   searchFilter,
 } from '../utils/kb_active.js'
 import KbIngestState from '#models/kb_ingest_state'
+import KbIndexGeneration from '#models/kb_index_generation'
+import { withKbDispatchLock } from '../utils/kb_dispatch_lock.js'
+import InstalledResource from '#models/installed_resource'
+import { CollectionManifestService } from './collection_manifest_service.js'
+import type { ZimCategoriesSpec } from '../../types/collections.js'
 import { PDFParse } from 'pdf-parse'
 import { createWorker } from 'tesseract.js'
 import { fromBuffer } from 'pdf2pic'
@@ -31,7 +41,15 @@ import { ZIM_BATCH_SIZE } from '../../constants/zim_extraction.js'
 import { hasMoreArticleBatches } from '../utils/zim_batch_decision.js'
 import { UnrecoverableError } from 'bullmq'
 import { decideContentReindex, type ReindexOutcome } from '../utils/content_reindex_decision.js'
-import { ProcessAndEmbedFileResponse, ProcessZIMFileResponse, RAGResult, RerankedRAGResult, StoredFileInfo } from '../../types/rag.js'
+import {
+  KbRecoveryMode,
+  KbRecoveryResult,
+  ProcessAndEmbedFileResponse,
+  ProcessZIMFileResponse,
+  RAGResult,
+  RerankedRAGResult,
+  StoredFileInfo,
+} from '../../types/rag.js'
 import type { KbIngestStateValue } from '../../types/kb_ingest_state.js'
 
 @inject()
@@ -125,17 +143,24 @@ export class RagService {
       const collectionExists = collections.collections.some((col) => col.name === collectionName)
 
       if (!collectionExists) {
-        await this.qdrant!.createCollection(collectionName, {
-          vectors: {
-            size: dimensions,
-            distance: 'Cosine',
-          },
-        })
+        try {
+          await this.qdrant!.createCollection(collectionName, {
+            vectors: { size: dimensions, distance: 'Cosine' },
+          })
+        } catch (error) {
+          // A concurrent search can recreate the collection during a reset.
+          if (!(error instanceof Error && 'status' in error && error.status === 409)) throw error
+        }
       }
 
       // Create payload indexes for faster filtering (idempotent — Qdrant ignores duplicates)
       await this.qdrant!.createPayloadIndex(collectionName, {
         field_name: 'source',
+        field_schema: 'keyword',
+        wait: true,
+      })
+      await this.qdrant!.createPayloadIndex(collectionName, {
+        field_name: 'kb_generation',
         field_schema: 'keyword',
       })
       await this.qdrant!.createPayloadIndex(collectionName, {
@@ -147,6 +172,7 @@ export class RagService {
       await this.qdrant!.createPayloadIndex(collectionName, {
         field_name: 'collection',
         field_schema: 'keyword',
+        wait: true,
       })
       // The per-file search switch (upstream f1624228); see utils/kb_active.ts.
       await this.qdrant!.createPayloadIndex(collectionName, {
@@ -173,25 +199,6 @@ export class RagService {
       logger.error('Error ensuring Qdrant collection')
       throw error
     }
-  }
-
-  /**
-   * Sanitizes text to ensure it's safe for JSON encoding and Qdrant storage.
-   * Removes problematic characters that can cause "unexpected end of hex escape" errors:
-   * - Null bytes (\x00)
-   * - Invalid Unicode sequences
-   * - Control characters (except newlines, tabs, and carriage returns)
-   */
-  private sanitizeText(text: string): string {
-    return text
-      // Null bytes
-      .replace(/\x00/g, '')
-      // Problematic control characters (keep \n, \r, \t)
-      .replace(/[\x01-\x08\x0B-\x0C\x0E-\x1F\x7F]/g, '')
-      // Invalid Unicode surrogates
-      .replace(/[\uD800-\uDFFF]/g, '')
-      // Trim extra whitespace
-      .trim()
   }
 
   /**
@@ -449,18 +456,22 @@ export class RagService {
         )
       }
 
+      if (metadata.embedding_run && embeddings.length !== chunks.length) {
+        throw new Error('Some replacement embeddings were unavailable.')
+      }
       const timestamp = Date.now()
 
       // Every chunk in this call shares one source, so sanitize it once.
-      const sanitizedSource = typeof metadata.source === 'string'
-        ? this.sanitizeText(metadata.source)
-        : 'unknown'
+      const source = typeof metadata.source === 'string' ? metadata.source : 'unknown'
+      const sanitizedSource = sanitizeVectorText(source)
 
       // Carry the file's search switch onto the new points, so re-indexing a file
       // that was switched off (a retry, a forced re-embed, a replaced file) does
       // not quietly switch it back on (upstream f1624228). Read here, after the
       // slow embedding step, to keep it as close to the write as it can be.
-      const active = await this.sourceActive(sanitizedSource)
+      const policy = await this.sourcePolicy(source)
+      const active = policy.active
+      if (metadata.kb_generation) metadata.collection = policy.collection
 
       // Iterate over successfully-embedded chunks only. successfulChunkIndices
       // is parallel to embeddings[] (both built in lockstep during the batch
@@ -470,7 +481,7 @@ export class RagService {
       const points = successfulChunkIndices.map((origIndex, position) => {
         const chunkText = chunks[origIndex]
         // Sanitize text to prevent JSON encoding errors
-        const sanitizedText = this.sanitizeText(chunkText)
+        const sanitizedText = sanitizeVectorText(chunkText)
 
         // Extract keywords from content
         const contentKeywords = this.extractKeywords(sanitizedText)
@@ -494,7 +505,11 @@ export class RagService {
         return {
           // A stalled job can run twice. Qdrant upsert then replaces the same
           // chunk, while other articles/sections keep distinct scopes.
-          id: stableVectorPointId(sanitizedSource, pointScope, origIndex),
+          id: stableVectorPointId(
+            sanitizedSource,
+            metadata.kb_generation ? `${metadata.kb_generation}:${pointScope}` : pointScope,
+            origIndex
+          ),
           vector: embeddings[position],
           payload: {
             ...metadata,
@@ -511,7 +526,10 @@ export class RagService {
         }
       })
 
-      await this.qdrant!.upsert(RagService.CONTENT_COLLECTION_NAME, { points })
+      await this.qdrant!.upsert(RagService.CONTENT_COLLECTION_NAME, {
+        points,
+        ...(metadata.kb_generation ? { wait: true } : {}),
+      })
 
       // The switch may have moved while these points were being written, and the
       // switch's own update can only reach points that already existed. Read it
@@ -519,10 +537,15 @@ export class RagService {
       // the points, so whichever order the two land in, the file ends up as the
       // row says.
       if (points.length > 0) {
-        const activeNow = await this.sourceActive(sanitizedSource)
-        if (activeNow !== active) {
+        const latest = await this.sourcePolicy(source)
+        const activeNow = latest.active
+        const collectionNow = metadata.kb_generation ? latest.collection : metadata.collection
+        if (activeNow !== active || collectionNow !== metadata.collection) {
           await this.qdrant!.setPayload(RagService.CONTENT_COLLECTION_NAME, {
-            payload: { active: activeNow },
+            payload: {
+              active: activeNow,
+              ...(metadata.kb_generation ? { collection: collectionNow } : {}),
+            },
             points: points.map((point) => point.id),
           })
         }
@@ -624,7 +647,9 @@ export class RagService {
     batchOffset?: number,
     onProgress?: (percent: number) => Promise<void>,
     collection?: string,
-    resumeAtDirent?: number
+    resumeAtDirent?: number,
+    replacementRun?: string,
+    generation: string | undefined = replacementRun
   ): Promise<ProcessZIMFileResponse> {
     const zimExtractionService = new ZIMExtractionService()
 
@@ -655,34 +680,36 @@ export class RagService {
       const zimChunk = zimChunks[i]
       const result = await this.embedAndStoreText(zimChunk.text, {
         source: filepath,
-        content_type: 'zim_article',
-        // Without this the ZIM path writes points with no `collection` at all, so
-        // getKnowledgeCollections() (which facets on it) never sees them.
-        ...(collection ? { collection } : {}),
+          ...(replacementRun ? { embedding_run: replacementRun } : {}),
+          ...(generation ? { kb_generation: generation } : {}),
+          content_type: 'zim_article',
+          // Without this the ZIM path writes points with no `collection` at all, so
+          // getKnowledgeCollections() (which facets on it) never sees them.
+          ...(collection ? { collection } : {}),
 
-        // Article-level context
-        article_title: zimChunk.articleTitle,
-        article_path: zimChunk.articlePath,
+          // Article-level context
+          article_title: zimChunk.articleTitle,
+          article_path: zimChunk.articlePath,
 
-        // Section-level context
-        section_title: zimChunk.sectionTitle,
-        full_title: zimChunk.fullTitle,
-        hierarchy: zimChunk.hierarchy,
-        section_level: zimChunk.sectionLevel,
+          // Section-level context
+          section_title: zimChunk.sectionTitle,
+          full_title: zimChunk.fullTitle,
+          hierarchy: zimChunk.hierarchy,
+          section_level: zimChunk.sectionLevel,
 
-        // Use the same document ID for all chunks from the same article for grouping in search results
-        document_id: zimChunk.documentId,
+          // Use the same document ID for all chunks from the same article for grouping in search results
+          document_id: zimChunk.documentId,
 
-        // Archive metadata
-        archive_title: zimChunk.archiveMetadata.title,
-        archive_creator: zimChunk.archiveMetadata.creator,
-        archive_publisher: zimChunk.archiveMetadata.publisher,
-        archive_date: zimChunk.archiveMetadata.date,
-        archive_language: zimChunk.archiveMetadata.language,
-        archive_description: zimChunk.archiveMetadata.description,
+          // Archive metadata
+          archive_title: zimChunk.archiveMetadata.title,
+          archive_creator: zimChunk.archiveMetadata.creator,
+          archive_publisher: zimChunk.archiveMetadata.publisher,
+          archive_date: zimChunk.archiveMetadata.date,
+          archive_language: zimChunk.archiveMetadata.language,
+          archive_description: zimChunk.archiveMetadata.description,
 
-        // Extraction metadata - not overly relevant for search, but could be useful for debugging and future features...
-        extraction_strategy: zimChunk.strategy,
+          // Extraction metadata - not overly relevant for search, but could be useful for debugging and future features...
+          extraction_strategy: zimChunk.strategy,
         },
         undefined,
         `zim:${startOffset}:${i}`
@@ -690,6 +717,8 @@ export class RagService {
 
       if (result) {
         totalChunks += result.chunks
+      } else if (replacementRun) {
+        throw new Error('A replacement passage could not be indexed.')
       }
 
       if (onProgress) {
@@ -747,7 +776,9 @@ export class RagService {
     filepath: string,
     deleteAfterEmbedding: boolean = false,
     onProgress?: (percent: number) => Promise<void>,
-    collection?: string
+    collection?: string,
+    replacementRun?: string,
+    generation: string | undefined = replacementRun
   ): Promise<{ success: boolean; message: string; chunks?: number }> {
     if (!extractedText || extractedText.trim().length === 0) {
       return { success: false, message: 'Process completed successfully, but no text was found to embed.' }
@@ -755,8 +786,12 @@ export class RagService {
 
     const embedResult = await this.embedAndStoreText(extractedText, {
       source: filepath,
-      ...(collection ? { collection } : {})
-    }, onProgress)
+        ...(replacementRun ? { embedding_run: replacementRun } : {}),
+        ...(generation ? { kb_generation: generation } : {}),
+        ...(collection ? { collection } : {}),
+      },
+      onProgress
+    )
 
     if (!embedResult) {
       return { success: false, message: 'Failed to embed and store the extracted text.' }
@@ -787,7 +822,9 @@ export class RagService {
     batchOffset?: number,
     onProgress?: (percent: number) => Promise<void>,
     collection?: string,
-    resumeAtDirent?: number
+    resumeAtDirent?: number,
+    replacementRun?: string,
+    generation: string | undefined = replacementRun
   ): Promise<ProcessAndEmbedFileResponse> {
     try {
       // Partial downloads stage as `<name>.zim.tmp` until the atomic rename to
@@ -823,7 +860,9 @@ export class RagService {
           batchOffset,
           onProgress,
           collection,
-          resumeAtDirent
+          resumeAtDirent,
+          replacementRun,
+          generation
         )
       }
 
@@ -854,7 +893,15 @@ export class RagService {
         : undefined
 
       // Embed extracted text and cleanup
-      return await this.embedTextAndCleanup(extractedText, filepath, deleteAfterEmbedding, scaledProgress, collection)
+      return await this.embedTextAndCleanup(
+        extractedText,
+        filepath,
+        deleteAfterEmbedding,
+        scaledProgress,
+        collection,
+        replacementRun,
+        generation
+      )
     } catch (error) {
       logger.error('[RAG] Error processing and embedding file')
       // A saved cursor beyond the archive cannot recover on retry. Let the
@@ -949,14 +996,16 @@ export class RagService {
         `[RAG] Searching for top ${searchLimit} semantic matches (threshold: ${scoreThreshold})`
       )
 
-      const searchResults = await this.qdrant!.search(RagService.CONTENT_COLLECTION_NAME, {
-        vector: response.embeddings[0],
-        limit: searchLimit,
-        score_threshold: scoreThreshold,
-        with_payload: true,
-        // Leaves out files switched off in the knowledge base panel.
-        filter: searchFilter(collection),
-      })
+      const searchResults = await KbIndexGeneration.readVisible((visible) =>
+        this.qdrant!.search(RagService.CONTENT_COLLECTION_NAME, {
+          vector: response.embeddings[0],
+          limit: searchLimit,
+          score_threshold: scoreThreshold,
+          with_payload: true,
+          // Leaves out files switched off in the knowledge base panel.
+          filter: { must: [searchFilter(collection), visible] },
+        })
+      )
 
       logger.debug(`[RAG] Found ${searchResults.length} results above threshold ${scoreThreshold}`)
 
@@ -1156,33 +1205,48 @@ export class RagService {
    */
   public async hasDocuments(): Promise<boolean> {
     try {
-      await this._ensureCollection(RagService.CONTENT_COLLECTION_NAME, RagService.EMBEDDING_DIMENSION)
-      const page = await this.qdrant!.scroll(RagService.CONTENT_COLLECTION_NAME, {
-        filter: searchFilter(),
-        limit: 1,
-        with_payload: false,
-        with_vector: false,
-      })
+      await this._ensureCollection(
+        RagService.CONTENT_COLLECTION_NAME,
+        RagService.EMBEDDING_DIMENSION
+      )
+      const page = await KbIndexGeneration.readVisible((visible) =>
+        this.qdrant!.scroll(RagService.CONTENT_COLLECTION_NAME, {
+          filter: { must: [searchFilter(), visible] },
+          limit: 1,
+          with_payload: false,
+          with_vector: false,
+        })
+      )
       return page.points.length > 0
     } catch {
       return false
     }
   }
 
-  /** Whether search may use a file: its row's switch, or on when it has no row. */
-  private async sourceActive(source: string): Promise<boolean> {
-    const row = await KbIngestState.query().select('active').where('file_path', source).first()
-    return row ? effectiveActive(row.active) : true
+  /** Read both values together so a replacement batch sees one saved file policy. */
+  private async sourcePolicy(source: string) {
+    const row = await KbIngestState.query()
+      .select('active', 'collection')
+      .where('file_path', source)
+      .first()
+    return { active: row ? effectiveActive(row.active) : true, collection: row?.collection ?? null }
   }
 
   /** Whether Qdrant holds any points for a source. */
-  private async sourceHasPoints(source: string): Promise<boolean> {
-    const page = await this.qdrant!.scroll(RagService.CONTENT_COLLECTION_NAME, {
-      filter: { must: [{ key: 'source', match: { value: source } }] },
-      limit: 1,
-      with_payload: false,
-      with_vector: false,
-    })
+  public async hasPublishedSource(source: string): Promise<boolean> {
+    await this._ensureCollection(RagService.CONTENT_COLLECTION_NAME)
+    const page = await KbIndexGeneration.readVisible(
+      (visible) =>
+        this.qdrant!.scroll(RagService.CONTENT_COLLECTION_NAME, {
+          filter: {
+            must: [{ key: 'source', match: { value: sanitizeVectorText(source) } }, visible],
+          },
+          limit: 1,
+          with_payload: false,
+          with_vector: false,
+        }),
+      source
+    )
     return page.points.length > 0
   }
 
@@ -1203,7 +1267,7 @@ export class RagService {
   private async ensureStateRowForSource(source: string): Promise<KbIngestState | null> {
     const existing = await KbIngestState.query().where('file_path', source).first()
     if (existing) return existing
-    if (!(await this.sourceHasPoints(source))) return null
+    if (!(await this.hasPublishedSource(source))) return null
     return KbIngestState.firstOrCreate(
       { file_path: source },
       { file_path: source, state: 'indexed', chunks_embedded: 0, collection: null, active: true }
@@ -1279,6 +1343,7 @@ export class RagService {
             size: stats?.size ?? null,
             uploadedAt: stats?.modifiedTime.toISOString() ?? null,
             isUserUpload,
+            isBuiltinDoc: this.isBuiltinDoc(source),
             collection: row?.collection ?? null,
             active: row?.active ?? true,
           }
@@ -1297,11 +1362,14 @@ export class RagService {
    */
   public async getKnowledgeCollections(): Promise<string[]> {
     await this._ensureCollection(RagService.CONTENT_COLLECTION_NAME, RagService.EMBEDDING_DIMENSION)
-    const facetResult = await this.qdrant!.facet(RagService.CONTENT_COLLECTION_NAME, {
-      key: 'collection',
-      limit: RagService.FACET_SOURCE_LIMIT,
-      exact: true,
-    })
+    const facetResult = await KbIndexGeneration.readVisible((visible) =>
+      this.qdrant!.facet(RagService.CONTENT_COLLECTION_NAME, {
+        filter: { must: [visible] },
+        key: 'collection',
+        limit: RagService.FACET_SOURCE_LIMIT,
+        exact: true,
+      })
+    )
     const collections = new Set<string>()
     for (const hit of facetResult.hits) {
       if (typeof hit.value === 'string') collections.add(hit.value)
@@ -1516,7 +1584,7 @@ export class RagService {
   /**
    * Queue a single file for embedding — the per-card "Index" action for files
    * sitting in `pending_decision` (Manual mode) or retrying after `failed`
-   * (RFC #883 §5). `force` clears the file's existing points first (re-embed).
+   * (RFC #883 §5). A forced run retires older points after the final batch succeeds.
    *
    * Adapted from upstream's embedSingleFile to our fork's plumbing: our
    * EmbedFileJob.dispatch already dedupes in-flight jobs (created:false), and
@@ -1527,7 +1595,11 @@ export class RagService {
   public async embedSingleFile(
     source: string,
     force: boolean = false
-  ): Promise<{ success: boolean; code?: 'not_found' | 'inflight' | 'delete_failed' | 'dispatch_failed'; message: string }> {
+  ): Promise<{
+    success: boolean
+    code?: 'not_found' | 'inflight' | 'delete_failed' | 'dispatch_failed'
+    message: string
+  }> {
     const stateRow = await KbIngestState.query().where('file_path', source).first()
     if (!stateRow) {
       const uploadsAbsPath = resolve(join(process.cwd(), RagService.UPLOADS_STORAGE_PATH))
@@ -1545,25 +1617,6 @@ export class RagService {
       }
     }
 
-    if (force) {
-      try {
-        await this._ensureCollection(
-          RagService.CONTENT_COLLECTION_NAME,
-          RagService.EMBEDDING_DIMENSION
-        )
-        await this.qdrant!.delete(RagService.CONTENT_COLLECTION_NAME, {
-          filter: { must: [{ key: 'source', match: { value: source } }] },
-        })
-      } catch (err) {
-        logger.error('[RAG] Failed to delete prior points; aborting re-embed:', err)
-        return {
-          success: false,
-          code: 'delete_failed',
-          message: 'Failed to clear prior embeddings before re-embed.',
-        }
-      }
-    }
-
     try {
       const { EmbedFileJob } = await import('#jobs/embed_file_job')
       const fileName = source.split(/[/\\]/).pop() || source
@@ -1572,6 +1625,7 @@ export class RagService {
         filePath: source,
         fileName,
         fileSize: stats?.size,
+        ...(force ? { replaceExisting: true } : {}),
       })
       if (!result.created) {
         return {
@@ -1604,11 +1658,14 @@ export class RagService {
    */
   private async facetDistinctSources(): Promise<Set<string>> {
     const sources = new Set<string>()
-    const facetResult = await this.qdrant!.facet(RagService.CONTENT_COLLECTION_NAME, {
-      key: 'source',
-      limit: RagService.FACET_SOURCE_LIMIT,
-      exact: true,
-    })
+    const facetResult = await KbIndexGeneration.readVisible((visible) =>
+      this.qdrant!.facet(RagService.CONTENT_COLLECTION_NAME, {
+        filter: { must: [visible] },
+        key: 'source',
+        limit: RagService.FACET_SOURCE_LIMIT,
+        exact: true,
+      })
+    )
     for (const hit of facetResult.hits) {
       if (typeof hit.value === 'string') sources.add(hit.value)
     }
@@ -1653,11 +1710,52 @@ export class RagService {
 
   /** Remove a source's state and vectors without touching its file on disk. */
   public async purgeIndexedSource(source: string): Promise<void> {
-    await this._ensureCollection(RagService.CONTENT_COLLECTION_NAME, RagService.EMBEDDING_DIMENSION)
-    await this.qdrant!.delete(RagService.CONTENT_COLLECTION_NAME, {
-      filter: { must: [{ key: 'source', match: { value: source } }] },
+    await withKbDispatchLock(async () => {
+      await this._ensureCollection(
+        RagService.CONTENT_COLLECTION_NAME,
+        RagService.EMBEDDING_DIMENSION
+      )
+      await this.qdrant!.delete(RagService.CONTENT_COLLECTION_NAME, {
+        wait: true,
+        filter: { must: [{ key: 'source', match: { value: source } }] },
+      })
+      await KbIngestState.remove(source)
+      await KbIndexGeneration.query().where('file_path', source).delete()
     })
-    await KbIngestState.remove(source)
+  }
+
+  /** Retire only the previous publication. A delayed delete cannot match a newer staged run. */
+  public async finishReplacement(
+    source: string,
+    runId: string,
+    previousRun?: string | null
+  ): Promise<void> {
+    await this._ensureCollection(RagService.CONTENT_COLLECTION_NAME)
+    const priorGeneration =
+      previousRun && previousRun !== runId
+        ? [{ key: 'kb_generation', match: { value: previousRun } }]
+        : []
+    await this.qdrant!.delete(RagService.CONTENT_COLLECTION_NAME, {
+      wait: true,
+      filter: {
+        must: [{ key: 'source', match: { value: sanitizeVectorText(source) } }],
+        should: [{ is_empty: { key: 'kb_generation' } }, ...priorGeneration],
+      },
+    })
+  }
+
+  /** Remove only the abandoned run's staging. Other generations can share this source. */
+  public async discardGeneration(source: string, runId: string): Promise<void> {
+    await this._ensureCollection(RagService.CONTENT_COLLECTION_NAME)
+    await this.qdrant!.delete(RagService.CONTENT_COLLECTION_NAME, {
+      wait: true,
+      filter: {
+        must: [
+          { key: 'source', match: { value: sanitizeVectorText(source) } },
+          { key: 'kb_generation', match: { value: runId } },
+        ],
+      },
+    })
   }
 
   /** Remove pre-upgrade random-ID points while retaining every stable-ID retry write. */
@@ -1665,7 +1763,7 @@ export class RagService {
     await this._ensureCollection(RagService.CONTENT_COLLECTION_NAME, RagService.EMBEDDING_DIMENSION)
     await this.qdrant!.delete(RagService.CONTENT_COLLECTION_NAME, {
       filter: {
-        must: [{ key: 'source', match: { value: this.sanitizeText(source) } }],
+        must: [{ key: 'source', match: { value: sanitizeVectorText(source) } }],
         must_not: [{ key: 'point_id_scheme', match: { value: STABLE_VECTOR_ID_SCHEME } }],
       },
     })
@@ -1692,12 +1790,18 @@ export class RagService {
   public async purgeOrphanedSources(sources: string[]): Promise<number> {
     if (sources.length === 0) return 0
     try {
-      // Keep state-first ordering here: the orphan sweep discovers leftover
-      // Qdrant points and retries them if the vector delete fails.
-      await this._ensureCollection(RagService.CONTENT_COLLECTION_NAME, RagService.EMBEDDING_DIMENSION)
-      await KbIngestState.query().whereIn('file_path', sources).delete()
-      await this.qdrant!.delete(RagService.CONTENT_COLLECTION_NAME, {
-        filter: { must: [{ key: 'source', match: { any: sources } }] },
+      await withKbDispatchLock(async () => {
+        await this._ensureCollection(
+          RagService.CONTENT_COLLECTION_NAME,
+          RagService.EMBEDDING_DIMENSION
+        )
+        await KbIngestState.query().whereIn('file_path', sources).delete()
+        // Retain publication pointers if the vector delete fails so the next orphan sweep can see them.
+        await this.qdrant!.delete(RagService.CONTENT_COLLECTION_NAME, {
+          wait: true,
+          filter: { must: [{ key: 'source', match: { any: sources } }] },
+        })
+        await KbIndexGeneration.query().whereIn('file_path', sources).delete()
       })
       logger.info(`[RAG] Purged ${sources.length} orphaned source(s) with no file on disk`)
       return sources.length
@@ -1709,16 +1813,18 @@ export class RagService {
 
   public async deleteFileBySource(source: string): Promise<{ success: boolean; message: string }> {
     try {
-      await this._ensureCollection(
-        RagService.CONTENT_COLLECTION_NAME,
-        RagService.EMBEDDING_DIMENSION
-      )
+      return await withKbDispatchLock(async () => {
+        await this._ensureCollection(
+          RagService.CONTENT_COLLECTION_NAME,
+          RagService.EMBEDDING_DIMENSION
+        )
 
-      await this.qdrant!.delete(RagService.CONTENT_COLLECTION_NAME, {
-        filter: {
-          must: [{ key: 'source', match: { value: source } }],
-        },
-      })
+        await this.qdrant!.delete(RagService.CONTENT_COLLECTION_NAME, {
+          wait: true,
+          filter: {
+            must: [{ key: 'source', match: { value: source } }],
+          },
+        })
 
       logger.info('[RAG] Deleted all points for source')
 
@@ -1740,11 +1846,176 @@ export class RagService {
       // this, the next scanAndSyncStorage would see `indexed + no chunks` for a
       // path that no longer exists in storage and try to re-embed nothing.
       await KbIngestState.remove(source)
+        await KbIndexGeneration.query().where('file_path', source).delete()
 
-      return { success: true, message: 'File removed from knowledge base.' }
+        return { success: true, message: 'File removed from knowledge base.' }
+      })
     } catch {
       logger.error('[RAG] Error deleting file from knowledge base')
       return { success: false, message: 'Error deleting file from knowledge base.' }
+    }
+  }
+
+  private isBuiltinDoc(source: string): boolean {
+    return (
+      source === join(process.cwd(), 'README.md') ||
+      source.startsWith(join(process.cwd(), 'docs') + sep)
+    )
+  }
+
+  public async recoverIndex(
+    mode: KbRecoveryMode,
+    cancelled: AbortSignal
+  ): Promise<KbRecoveryResult> {
+    const { EmbedFileJob } = await import('#jobs/embed_file_job')
+    const name = RagService.CONTENT_COLLECTION_NAME
+    let queued = 0
+    let resetStarted = false
+    let cleared = false
+    const stopped = (): KbRecoveryResult => ({
+      status: 'cancelled',
+      filesQueued: queued,
+      message: `Recovery cancelled before resetting the index. Queued ${queued} files for re-embedding.`,
+    })
+    try {
+      const result = await EmbedFileJob.withIdleQueue<KbRecoveryResult>(async (add, ownership) => {
+        if (cancelled.aborted) return stopped()
+        await this._ensureCollection(name)
+        const indexed = await this.facetDistinctSources()
+        const rows = await KbIngestState.query().select('file_path', 'state')
+        const states = new Map(rows.map((row) => [row.file_path, row.state]))
+        const manual = (await KVStore.getValue('rag.defaultIngestPolicy')) === 'Manual'
+        const roots = [
+          join(process.cwd(), RagService.UPLOADS_STORAGE_PATH),
+          join(process.cwd(), ZIM_STORAGE_PATH),
+          join(process.cwd(), 'docs'),
+        ]
+        const known = [
+          ...new Set([
+            ...indexed,
+            ...rows.filter((row) => row.state === 'indexed').map((row) => row.file_path),
+          ]),
+        ]
+        const files = await discoverRecoveryFiles(
+          roots,
+          join(process.cwd(), 'README.md'),
+          known,
+          mode === 'reset'
+        )
+        // A freshly downloaded browse-only video can have no ingest row at all.
+        // Consult the cached catalog without requiring internet for a rebuild.
+        const catalog = await new CollectionManifestService().getCachedSpec<ZimCategoriesSpec>(
+          'zim_categories'
+        )
+        const browseIds = new Set(
+          catalog?.categories.flatMap((category) =>
+            category.tiers.flatMap((tier) =>
+              tier.resources
+                .filter((resource) => resource.skip_embedding)
+                .flatMap((resource) => [resource.id, ...(resource.previous_ids ?? [])])
+            )
+          )
+        )
+        const installed = await InstalledResource.query()
+          .where('resource_type', 'zim')
+          .select('file_path', 'resource_id')
+        const browsePaths = new Set(
+          installed
+            .filter((resource) => browseIds.has(resource.resource_id))
+            .map((resource) => resource.file_path)
+        )
+        const eligible = files.filter(
+          (file) =>
+            (!browsePaths.has(file) || states.get(file) === 'indexed' || indexed.has(file)) &&
+            shouldRecoverFile(states.get(file), indexed.has(file), manual, this.isBuiltinDoc(file))
+        )
+        let failures = 0
+        for (const file of eligible) {
+          if (cancelled.aborted) return stopped()
+          ownership.throwIfAborted()
+          try {
+            const job = await add({
+              filePath: file,
+              fileName: file.split(sep).at(-1)!,
+              replaceExisting: true,
+            })
+            if (job.created) queued++
+            else failures++
+          } catch (error) {
+            failures++
+            logger.error({ err: error }, '[RAG] Recovery could not enqueue a file')
+          }
+        }
+        if (failures) {
+          return {
+            status: 'failed',
+            filesQueued: queued,
+            message: `Queued ${queued} files for re-embedding. ${failures} could not be queued. The index was not reset. Try again when indexing finishes.`,
+          }
+        }
+        if (cancelled.aborted) return stopped()
+        ownership.throwIfAborted()
+        if (mode === 'reset') {
+          // Workers for the staged jobs wait on this lock. If publishing the
+          // plan failed, those jobs may still refresh their own files safely.
+          resetStarted = true
+          if (!(await this.qdrant!.deleteCollection(name)))
+            throw new Error('Index reset was not acknowledged.')
+          cleared = true
+          await KbIndexGeneration.query()
+            .whereNotNull('published_run')
+            .update({ published_run: null })
+          this.ensuredCollections.delete(name)
+          await this._ensureCollection(name)
+          // Keep active flags and collection assignments. Previously indexed
+          // files that are absent on disk cannot be restored by the queued jobs.
+          const present = new Set(files)
+          const missing = rows.filter(
+            (row) => row.state === 'indexed' && !present.has(row.file_path)
+          )
+          if (missing.length) {
+            await KbIngestState.query()
+              .whereIn(
+                'file_path',
+                missing.map((row) => row.file_path)
+              )
+              .where('state', 'indexed')
+              .update({
+                state: 'failed',
+                chunks_embedded: 0,
+                last_error: 'The original file was unavailable when the index was rebuilt.',
+              })
+          }
+        }
+        const prefix = cleared ? 'Search index reset. ' : ''
+        return {
+          status: 'queued',
+          filesQueued: queued,
+          message: `${prefix}Queued ${queued} files for indexing.`,
+        }
+      })
+      return (
+        result ?? {
+          status: 'busy',
+          filesQueued: 0,
+          message: 'The indexing queue is busy or paused. Let it finish and try again.',
+        }
+      )
+    } catch (error) {
+      logger.error({ err: error }, '[RAG] Knowledge base recovery failed')
+      const message =
+        error instanceof KbRecoveryStorageError
+          ? error.message
+          : cleared
+            ? 'The index was cleared. Recovery setup did not finish.'
+            : resetStarted
+              ? 'The search service did not confirm the reset. Check the index before trying again.'
+              : 'Recovery stopped before resetting the index. Check storage and the indexing services.'
+      return {
+        status: 'failed',
+        filesQueued: queued,
+        message: `${message} Queued ${queued} files for indexing.`,
+      }
     }
   }
 

@@ -1502,6 +1502,13 @@ export class DockerService {
   //   }
   // }
 
+  static nativeUpdateBlocker(serviceName: string): string | null {
+    if (serviceName === SERVICE_NAMES.OLLAMA && this.isNativeOllama()) {
+      return "Ollama is running natively (not in Docker). Update it via 'nomad upgrade ollama' on the host, not the admin container."
+    }
+    return null
+  }
+
   /**
    * Update a service container to a new image version while preserving volumes and data.
    * Includes automatic rollback if the new container fails health checks.
@@ -1518,12 +1525,8 @@ export class DockerService {
       // already hides this path for native installs; this guard mirrors
       // affectContainer's and is defense-in-depth for direct API calls or a
       // future UI regression. Fail loudly with the correct remediation.
-      if (serviceName === SERVICE_NAMES.OLLAMA && DockerService.isNativeOllama()) {
-        return {
-          success: false,
-          message: `Ollama is running natively (not in Docker). Update it via 'nomad upgrade ollama' on the host, not the admin container.`,
-        }
-      }
+      const hostManaged = DockerService.nativeUpdateBlocker(serviceName)
+      if (hostManaged) return { success: false, message: hostManaged }
 
       const service = await Service.query().where('service_name', serviceName).first()
       if (!service) {

@@ -9,6 +9,7 @@ import { BaseCommand, flags } from '@adonisjs/core/ace'
 import type { CommandOptions } from '@adonisjs/core/types/ace'
 import { Worker } from 'bullmq'
 import queueConfig from '#config/queue'
+import { RunExtractPmtilesJob } from '#jobs/run_extract_pmtiles_job'
 import { RunDownloadJob } from '#jobs/run_download_job'
 import { DownloadModelJob } from '#jobs/download_model_job'
 import { RunBenchmarkJob } from '#jobs/run_benchmark_job'
@@ -20,7 +21,6 @@ import { IngestDrugDataJob } from '#jobs/ingest_drug_data_job'
 import { ContentAutoUpdateJob } from '#jobs/content_auto_update_job'
 import { AppAutoUpdateJob } from '#jobs/app_auto_update_job'
 import { AutoUpdateJob } from '#jobs/auto_update_job'
-import KbIngestState from '#models/kb_ingest_state'
 import { safeEmbedFailureReason } from '../../util/embed_jobs.js'
 
 export default class QueueWork extends BaseCommand {
@@ -157,22 +157,20 @@ export default class QueueWork extends BaseCommand {
         typeof job.data?.filePath === 'string' &&
         job.data.filePath.trim().length > 0
       ) {
-        const filePath = job.data.filePath
         try {
-          await job.updateData({
-            ...job.data,
-            status: 'failed',
-            failedAt: job.finishedOn,
-            error: failureReason,
+          await EmbedFileJob.withCurrentJob(job, async (owner) => {
+            try {
+              await job.updateData({
+                ...job.data,
+                status: 'failed',
+                failedAt: job.finishedOn,
+                error: failureReason,
+              })
+            } catch {
+              this.logger.error(`[${queueName}] Failed to update embedding job failure state`)
+            }
+            await EmbedFileJob.recordFailure(job, owner, failureReason)
           })
-        } catch {
-          this.logger.error(`[${queueName}] Failed to update embedding job failure state`)
-        }
-
-        // Keep the writes independent: a Redis error must not suppress the
-        // durable file state, and persistence errors must not reject the listener.
-        try {
-          await KbIngestState.markFailed(filePath, failureReason)
         } catch {
           this.logger.error(`[${queueName}] Failed to persist embedding file failure state`)
         }
@@ -229,6 +227,7 @@ export default class QueueWork extends BaseCommand {
     const handlers = new Map<string, any>()
     const queues = new Map<string, string>()
 
+    handlers.set(RunExtractPmtilesJob.key, new RunExtractPmtilesJob())
     handlers.set(RunDownloadJob.key, new RunDownloadJob())
     handlers.set(DownloadModelJob.key, new DownloadModelJob())
     handlers.set(RunBenchmarkJob.key, new RunBenchmarkJob())
@@ -241,6 +240,7 @@ export default class QueueWork extends BaseCommand {
     handlers.set(AppAutoUpdateJob.key, new AppAutoUpdateJob())
     handlers.set(AutoUpdateJob.key, new AutoUpdateJob())
 
+    queues.set(RunExtractPmtilesJob.key, RunExtractPmtilesJob.queue)
     queues.set(RunDownloadJob.key, RunDownloadJob.queue)
     queues.set(DownloadModelJob.key, DownloadModelJob.queue)
     queues.set(RunBenchmarkJob.key, RunBenchmarkJob.queue)
@@ -285,6 +285,7 @@ export default class QueueWork extends BaseCommand {
   private getConcurrencyForQueue(queueName: string): number {
     const concurrencyMap: Record<string, number> = {
       [RunDownloadJob.queue]: 3,
+      [RunExtractPmtilesJob.queue]: 1,
       [DownloadModelJob.queue]: 2, // Lower concurrency for resource-intensive model downloads
       [RunBenchmarkJob.queue]: 1, // Run benchmarks one at a time for accurate results
       // Embedding is memory/CPU-heavy (chunking + embedding large ZIM libraries).

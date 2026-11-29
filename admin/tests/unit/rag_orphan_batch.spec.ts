@@ -1,3 +1,4 @@
+import { useGenerationDatabase } from '../helpers/kb_generation_database.js'
 import { test } from '@japa/runner'
 import KbIngestState from '#models/kb_ingest_state'
 import { RagService } from '#services/rag_service'
@@ -15,7 +16,8 @@ function fakeService(deleteCall: (call: DeleteCall) => Promise<void>) {
   return service
 }
 
-test.group('knowledge-base orphan batch', () => {
+test.group('knowledge-base orphan batch', (group) => {
+  group.each.setup(useGenerationDatabase)
   test('deletes state first and then sends one match.any filter', async ({ assert }) => {
     const sources = ['/kb/a.pdf', '/kb/b.pdf']
     const events: string[] = []

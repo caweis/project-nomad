@@ -1,3 +1,4 @@
+import { useGenerationDatabase } from '../helpers/kb_generation_database.js'
 import { test } from '@japa/runner'
 import { EmbedFileJob } from '#jobs/embed_file_job'
 import { RagService } from '#services/rag_service'
@@ -5,7 +6,8 @@ import { DockerService } from '#services/docker_service'
 import { OllamaService } from '#services/ollama_service'
 import KbIngestState from '#models/kb_ingest_state'
 
-test.group('embedding across an upgrade', () => {
+test.group('embedding across an upgrade', (group) => {
+  group.each.setup(useGenerationDatabase)
   for (const offset of [undefined, 0, 50]) {
     test(`preserves completed batches at offset ${offset ?? 'initial'}`, async ({ assert }) => {
       const original = {

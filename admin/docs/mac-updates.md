@@ -100,6 +100,18 @@ nomad upgrade kiwix --check
 
 The `--check` flag shows current versions, what's available, and what the upgrade command would do — without pulling anything or restarting anything.
 
+### Preview scheduled updates
+
+From a Mac with the Command Center running, use one of these commands to see what qualifies under your saved automatic update settings.
+
+```sh
+docker exec nomad_admin node ace auto-update:dry-run
+docker exec nomad_admin node ace app-auto-update:dry-run
+docker exec nomad_admin node ace content-auto-update:dry-run
+```
+
+The preview reports why the scheduler would run or skip an update. For example, a content download might exceed the remaining data budget. To check a different time, add `--now=2026-06-04T03:00:00`. A time without an offset uses the scheduler's local time zone. Each preview leaves the saved release dates and download budget intact.
+
 ---
 
 ## When the Settings → Updates page in the Command Center says "Update Failed"
