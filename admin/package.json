@@ -50,7 +50,7 @@
     "@japa/runner": "^4.2.0",
     "@scalar/api-reference": "1.85.0",
     "@swc/core": "1.11.24",
-    "@tanstack/eslint-plugin-query": "^5.81.2",
+    "@tanstack/eslint-plugin-query": "5.105.1",
     "@types/better-sqlite3": "^7.6.13",
     "@types/dockerode": "^3.3.41",
     "@types/luxon": "^3.6.2",
@@ -65,7 +65,7 @@
     "prettier": "^3.5.3",
     "ts-node-maintained": "^10.9.5",
     "typescript": "~5.8.3",
-    "vite": "6.4.3"
+    "vite": "6.4.5"
   },
   "dependencies": {
     "@adonisjs/auth": "^9.4.0",
@@ -87,11 +87,11 @@
     "@headlessui/react": "^2.2.4",
     "@inertiajs/react": "^2.0.13",
     "@markdoc/markdoc": "^0.5.2",
-    "@openzim/libzim": "^4.0.0",
+    "@openzim/libzim": "4.7.0",
     "@protomaps/basemaps": "^5.7.0",
     "@qdrant/js-client-rest": "^1.16.2",
     "@tabler/icons-react": "^3.34.0",
-    "@tailwindcss/vite": "^4.1.10",
+    "@tailwindcss/vite": "4.3.3",
     "@tanstack/react-query": "^5.81.5",
     "@tanstack/react-query-devtools": "^5.83.0",
     "@tanstack/react-virtual": "^3.13.12",
@@ -108,7 +108,7 @@
     "codemirror": "6.0.2",
     "dockerode": "5.0.1",
     "edge.js": "^6.2.1",
-    "fast-xml-parser": "^5.7.0",
+    "fast-xml-parser": "5.12.1",
     "fuse.js": "^7.1.0",
     "ioredis": "5.11.1",
     "ipaddr.js": "2.4.0",
@@ -126,14 +126,14 @@
     "react": "^19.1.0",
     "react-adonis-transmit": "^1.0.1",
     "react-dom": "^19.1.0",
-    "react-map-gl": "^8.1.0",
+    "react-map-gl": "8.1.3",
     "react-markdown": "^10.1.0",
     "reflect-metadata": "^0.2.2",
     "remark-gfm": "^4.0.1",
     "sharp": "0.35.5",
     "stopword": "^3.1.5",
     "stream-json": "3.7.0",
-    "systeminformation": "^5.31.7",
+    "systeminformation": "5.33.16",
     "tailwindcss": "^4.1.10",
     "tar": "7.5.22",
     "tesseract.js": "^7.0.0",
@@ -158,7 +158,6 @@
     ]
   },
   "allowScripts": {
-    "@openzim/libzim@4.0.0": true,
     "@swc/core@1.11.24": true,
     "better-sqlite3@12.6.2": true,
     "cpu-features@0.0.10": true,
@@ -167,7 +166,8 @@
     "protobufjs@7.6.5": true,
     "ssh2@1.17.0": true,
     "tesseract.js@7.0.0": true,
-    "vue-demi@0.14.10": false
+    "vue-demi@0.14.10": false,
+    "@openzim/libzim@4.7.0": true
   },
   "prettier": "@adonisjs/prettier-config"
 }
